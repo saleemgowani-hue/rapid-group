@@ -622,7 +622,10 @@ def _fonts():
     F = os.path.join(HERE, "fonts")
     for n, f in (("Cal-B", "Carlito-Bold.ttf"), ("Ari", "LiberationSans-Regular.ttf"), ("Ari-B", "LiberationSans-Bold.ttf"),
                  ("Guj", "NotoSansGujarati_700Bold.ttf"), ("Dev", "NotoSansDevanagari_700Bold.ttf")):
-        pdfmetrics.registerFont(TTFont(n, os.path.join(F, f)))
+        p = os.path.join(F, f)
+        if not os.path.exists(p):   # GitHub par fonts folder ke bahar upload ho gaye hon to
+            p = os.path.join(HERE, f)
+        pdfmetrics.registerFont(TTFont(n, p))
     return True
 _fonts()
 
