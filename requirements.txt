@@ -1,0 +1,11 @@
+streamlit==1.69.0
+google-genai
+anthropic
+openai
+reportlab>=4.4
+uharfbuzz
+pandas
+requests
+pymupdf
+openpyxl
+pillow
