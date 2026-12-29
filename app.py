@@ -3241,6 +3241,7 @@ login_gate()
 init()
 st.title("🚚 Rapid Group LR")
 st.caption(cfg("COMPANY_NAME"))
+st.title("🎤 बोलकर या फॉर्म भरकर LR बनाएं")
 # ---------- 💾 Backup / Restore (saara data ek file mein; password kabhi file mein nahi jaata) ----------
 def _bk_skip(k):
     k = str(k or "")
