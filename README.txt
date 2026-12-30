@@ -20,7 +20,9 @@ CONSIGNMENT REPORT
 - Menu > Consignment Report: samay, client ka type (Individual / Corporate) aur client chunein. PDF, Excel, Print, WhatsApp Web.
 - GST number wali party Corporate maani jaati hai, baaki Individual. Parties page par badal sakte hain.
 - Status: truck mein chadhi ho to "Loaded" aur date, warna "Booked".
-- Bhada tick karne par hi dikhta hai, aur sirf us LR ka jiska bhada wahi client deta hai.
+- Kya dikhana hai: Parties page par client banate waqt 'Hamara details sharing protocol' ya 'Client ki zaroorat' chunein. Client ki zaroorat ho to Amount, Sender, Weight waghera ke tick lagayein.
+- Company ka protocol Company Details page par ek baar set hota hai. Shuru mein Amount aur Payment type band hain.
+- Report page par Amount sirf us baar ke liye on / off ho sakta hai. Bhada sirf us LR ka dikhta hai jo wahi client deta hai.
 
 PARTY LEDGER
 - Menu > Party Ledger: Sender, Receiver ya Bill To mein se party chunein, phir Daily / Weekly / Monthly / Apni dates.

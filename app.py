@@ -2226,6 +2226,10 @@ def _pt_load_cb():
     p = bill_parties().get(k) if k and k != "__new__" else None
     ss["pt_name"] = (p or {}).get("name", ""); ss["pt_gstin"] = (p or {}).get("gstin", "")
     ss["pt_mob"] = (p or {}).get("mob", ""); ss["pt_mob2"] = (p or {}).get("mob2", ""); ss["pt_city"] = (p or {}).get("city", "")
+    sh, own = (_share_set(p["share"]), True) if p and isinstance(p.get("share"), list) else (share_company(), False)
+    ss["pt_rule"] = "client" if own else "company"
+    for x in SHARE_K:
+        ss["pt_sh_" + x] = x in sh
     ss["pt_ctype"] = (p or {}).get("ctype", "") if (p or {}).get("ctype") in CTYPES else ""
     ss["pt_state"] = (p or {}).get("state", "") if (p or {}).get("state") in GST_STATES else ""
     ss["pt_addr"] = (p or {}).get("addr", ""); ss["pt_tax"] = tax_mode((p or {}).get("tax"))
@@ -2247,6 +2251,10 @@ def _pt_save_cb():
         code = state_of(g)[0]
         rec.update(name=nm, addr=str(ss.get("pt_addr", "")).strip(), gstin=g, tax=ss.get("pt_tax", "NONE"), mob=str(ss.get("pt_mob", "")).strip(),
                    mob2=str(ss.get("pt_mob2", "")).strip(), city=str(ss.get("pt_city", "")).strip(), ctype=ss.get("pt_ctype", ""), state=code if code in GST_STATES else ss.get("pt_state", ""))
+        if ss.get("pt_rule") == "client":
+            rec["share"] = [x for x in SHARE_K if ss.get("pt_sh_" + x)]
+        else:   # company ka niyam: baad mein niyam badle to is client par bhi badlega
+            rec.pop("share", None)
         p[_pkey(nm)] = rec
         kv_set(PARTY_KEY, json.dumps(p, ensure_ascii=False)); party_names.clear(); place_names.clear()
         ss["ptmsg"] = ("success", f"Party '{nm}' save ho gayi. Ab LR aur Bill mein iska mobile, address aur GSTIN apne aap aayega.")
@@ -2278,7 +2286,8 @@ def parties_page():
     q = st.text_input("🔍 Party dhoondhein", key="pt_q").strip().lower()
     shown = [k for k in keys if not q or q in (" ".join(str(parties[k].get(z, "")) for z in ("name", "gstin", "mob", "mob2", "city"))).lower()]
     if shown:
-        st.dataframe(pd.DataFrame([{"Party": parties[k].get("name", k), "Mobile": parties[k].get("mob", ""), "City": parties[k].get("city", ""), "Client": client_type(k, parties), "GSTIN": parties[k].get("gstin", ""),
+        st.dataframe(pd.DataFrame([{"Party": parties[k].get("name", k), "Mobile": parties[k].get("mob", ""), "City": parties[k].get("city", ""), "Client": client_type(k, parties), "Consignment Report": "Client ki apni" if share_client(k, parties)[1] else "Company ka niyam",
+                                    "Report mein amount": "Haan" if "amount" in share_client(k, parties)[0] else "Nahi", "GSTIN": parties[k].get("gstin", ""),
                                     "State": GST_STATES.get(parties[k].get("state", ""), ""),
                                     "Address": str(parties[k].get("addr", "")).replace("\n", ", "),
                                     "Bill GST": TAX_OPTS.get(tax_mode(parties[k].get("tax")), "")} for k in shown]),
@@ -2290,6 +2299,8 @@ def parties_page():
     for k_ in ("pt_name", "pt_gstin", "pt_addr", "pt_mob", "pt_mob2", "pt_city", "pt_state", "pt_ctype"):
         ss.setdefault(k_, "")
     ss.setdefault("pt_tax", "NONE")
+    if "pt_rule" not in ss:
+        _pt_load_cb()
     st.selectbox("Nayi party jodein ya purani badlein", opts, key="pt_pick", on_change=_pt_load_cb,
                  format_func=lambda k: "➕ Nayi party" if k == "__new__" else f"✏️ {parties[k].get('name', k)}")
     with st.form("pt_form"):
@@ -2303,6 +2314,12 @@ def parties_page():
         b.selectbox("State (GSTIN ho to apne aap)", [""] + list(GST_STATES), key="pt_state", format_func=lambda k: GST_STATES.get(k, "-"))
         st.radio("Client", [""] + CTYPES, key="pt_ctype", horizontal=True, format_func=lambda k: k or "Apne aap (GST ho to Corporate)")
         st.radio("Bill mein GST", list(TAX_OPTS), key="pt_tax", format_func=lambda k: TAX_OPTS[k], horizontal=True)
+        st.markdown("**📋 Consignment Report mein is client ko kya dikhana hai?**")
+        st.radio("Kiske hisaab se?", ["company", "client"], key="pt_rule", format_func={"company": "Hamara details sharing protocol (Company Details page)", "client": "Client ki zaroorat (neeche ke tick)"}.get)
+        for i in range(0, len(SHARE), 3):
+            for col_, (x, t) in zip(st.columns(3), SHARE[i:i + 3]):
+                col_.checkbox(t, key="pt_sh_" + x)
+        st.caption("Tick tabhi lagenge jab upar 'Client ki zaroorat' chuna ho. RGP number, date, From aur To hamesha dikhte hain.")
         st.form_submit_button("💾 Party save karein", type="primary", use_container_width=True, on_click=_pt_save_cb)
     if ss.get("pt_pick") not in (None, "__new__"):
         st.button("🗑️ Ye party hatayein", on_click=_pt_del_cb)
@@ -3551,6 +3568,23 @@ def ledger_page():
 # ---------- 📦 CONSIGNMENT REPORT: ek client (Individual / Corporate) ke saare consignment; PDF, Excel, WhatsApp Web ----------
 CTYPES = ["Corporate", "Individual"]
 
+# ---- Details sharing protocol: kis client ko report mein kya dikhana hai ----
+SHARE = [("sender", "Sender"), ("receiver", "Receiver"), ("goods", "Goods (maal)"), ("units", "Units"), ("weight", "Weight"), ("invoice", "Invoice No"),
+         ("eway", "E-way Bill"), ("truck", "Truck No"), ("status", "Status"), ("payment", "Payment type"), ("amount", "Amount (bhada)")]
+SHARE_K = [k for k, _ in SHARE]
+
+def _share_set(v):
+    return [k for k in SHARE_K if k in (v if isinstance(v, (list, tuple)) else str(v or "").split(","))]
+
+def share_company():
+    """Company ka apna niyam (Company Details page)."""
+    return _share_set(cfg("REPORT_SHARE", "sender,receiver,goods,units,weight,invoice,eway,truck,status"))
+
+def share_client(name, parties=None):
+    """(kya dikhana hai, client ki apni setting hai ya nahi)"""
+    r = (bill_parties() if parties is None else parties).get(_pkey(name)) or {}
+    return (_share_set(r.get("share")), True) if isinstance(r.get("share"), list) else (share_company(), False)
+
 def client_type(name, parties=None):
     """Parties page par chuna hua; na chuna ho to GST number wali party Corporate, baaki Individual."""
     r = (bill_parties() if parties is None else parties).get(_pkey(name)) or {}
@@ -3561,26 +3595,28 @@ def cons_status(r):
         return "Loaded " + dmy(load_day(r))
     return "Booked"
 
-def cons_make(party, d1, d2, role="", amounts=False, rows=None):
-    """role: consignor / consignee / billto, ya khaali = jisme bhi ye party ho."""
+def cons_make(party, d1, d2, role="", show=None, rows=None):
+    """role: consignor / consignee / billto, ya khaali = jisme bhi ye party ho. show: SHARE ke khane (None = client ki setting)."""
     rows = lr_all() if rows is None else rows
+    show = share_client(party)[0] if show is None else _share_set(show)
     me, byno = _pkey(party), {_norm_no(r["lr_no"]): r for r in rows}
     out = [r for r in rows if _lr_date(r) and d1 <= _lr_date(r) <= d2 and any(_pkey(r.get(w)) == me for w in ([role] if role else WHO))]
     out.sort(key=lambda r: (_lr_date(r), r["lr_no"]))
-    heads = [("SN", 22, "c"), ("RGP No", 48, "c"), ("Date", 52, "c"), ("Sender", 98, "l"), ("Receiver", 98, "l"), ("From", 56, "l"), ("To", 60, "l"),
-             ("Goods", 112, "l"), ("Units", 32, "c"), ("Weight", 46, "c"), ("Invoice No", 60, "c"), ("E-way Bill", 66, "c"), ("Truck No", 60, "c"), ("Status", 52, "c")]
-    if amounts:
-        heads += [("Payment", 50, "c"), ("Amount Rs", 52, "r")]
-    body, tot = [], 0.0
-    for i, r in enumerate(out, 1):
-        x = [i, r["lr_no"], _lr_date(r), r["consignor"], r["consignee"], r["frm"], r["to"], goods_txt(r), num(units_txt([r])) or "", wtxt(r), r["invoice"], r["eway"], tnorm(r["truck"]), cons_status(r)]
-        if amounts:   # doosri party ka bhada is client ko nahi dikhta
-            who, a, _ = lr_account(r, byno); mine = _pkey(who) == me
-            tot += a if mine else 0
-            x += [r["ftype"], a if mine else ""]
-        body.append(x)
-    return {"party": party, "from": d1, "to": d2, "role": role, "amounts": amounts, "heads": heads, "rows": body, "n": len(out), "units": num(units_txt(out)),
-            "kg": kg_txt(out), "loaded": sum(1 for r in out if tnorm(r["truck"])), "total": round(tot, 2)}
+    def amount(r):   # doosri party ka bhada is client ko nahi dikhta
+        who, a, _ = lr_account(r, byno)
+        return a if _pkey(who) == me else ""
+    # (key, naam, PDF chaudai, kism, Excel chaudai, value)
+    ALL = [("sn", "SN", 22, "c", 6, None), ("no", "RGP No", 48, "c", 12, lambda r: r["lr_no"]), ("date", "Date", 52, "c", 13, _lr_date),
+           ("sender", "Sender", 98, "l", 28, lambda r: r["consignor"]), ("receiver", "Receiver", 98, "l", 28, lambda r: r["consignee"]),
+           ("from", "From", 56, "l", 15, lambda r: r["frm"]), ("to", "To", 60, "l", 16, lambda r: r["to"]), ("goods", "Goods", 112, "l", 32, goods_txt),
+           ("units", "Units", 32, "c", 8, lambda r: num(units_txt([r])) or ""), ("weight", "Weight", 46, "c", 12, wtxt), ("invoice", "Invoice No", 60, "c", 18, lambda r: r["invoice"]),
+           ("eway", "E-way Bill", 66, "c", 18, lambda r: r["eway"]), ("truck", "Truck No", 60, "c", 15, lambda r: tnorm(r["truck"])), ("status", "Status", 52, "c", 13, cons_status),
+           ("payment", "Payment", 50, "c", 11, lambda r: r["ftype"]), ("amount", "Amount Rs", 52, "r", 13, amount)]
+    cols = [x for x in ALL if x[0] not in SHARE_K or x[0] in show]
+    body = [[i if x[0] == "sn" else x[5](r) for x in cols] for i, r in enumerate(out, 1)]
+    return {"party": party, "from": d1, "to": d2, "role": role, "show": show, "keys": [x[0] for x in cols], "heads": [x[1:4] for x in cols], "xw": [x[4] for x in cols],
+            "rows": body, "n": len(out), "units": num(units_txt(out)), "kg": kg_txt(out), "loaded": sum(1 for r in out if tnorm(r["truck"])),
+            "total": round(sum(num(amount(r)) for r in out), 2)}
 
 def cons_name(C):
     return led_name(C).replace("Ledger_", "Consignment_", 1)
@@ -3591,8 +3627,8 @@ def cons_cell(v, kind=""):
     return v.strftime("%d-%m-%Y") if isinstance(v, dt.date) else f"{v:g}" if isinstance(v, float) and v == int(v) else inr(v) if isinstance(v, float) else str(v)
 
 def cons_total(C):
-    t = ["", "TOTAL", "", f"{C['n']} consignment", "", "", "", "", C["units"] or "", C["kg"], "", "", "", ""]
-    return t + (["", inr(C["total"])] if C["amounts"] else [])
+    v = {"no": f"TOTAL ({C['n']})", "units": C["units"] or "", "weight": C["kg"], "amount": C["total"]}
+    return [v.get(k, "") for k in C["keys"]]
 
 def cons_pdf(C):
     from reportlab.lib import colors
@@ -3636,7 +3672,6 @@ def cons_xlsx(C):
         x.alignment = Alignment(horizontal="center", vertical="center"); ws.row_dimensions[r].height = h
         if bg:
             x.fill = fill(bg)
-    W = [6, 12, 13, 28, 28, 15, 16, 32, 8, 12, 18, 18, 15, 13, 11, 13]
     def put(r, vals, bold=False, bg=None, white=False):
         for i, v in enumerate(vals, 1):
             x = ws.cell(r, i, None if v == "" else v); x.font = F(size=10, bold=bold, color="FFFFFF" if white else "000000"); x.border = bx
@@ -3648,14 +3683,14 @@ def cons_xlsx(C):
                 x.fill = fill(bg)
     put(7, [h[0] for h in hs], True, "8E3B2A", True); ws.row_dimensions[7].height = 24
     for i in range(n):
-        ws.column_dimensions[GL(i + 1)].width = W[i]
+        ws.column_dimensions[GL(i + 1)].width = C["xw"][i]
     for k, r in enumerate(C["rows"]):
-        put(8 + k, r); _xl_wrap_row(ws, 8 + k, [(4, 28), (5, 28), (8, 32), (11, 18), (12, 18)])
+        put(8 + k, r); _xl_wrap_row(ws, 8 + k, [(i, w) for i, w in enumerate(C["xw"], 1) if w >= 18])
     t, e = cons_total(C), 7 + len(C["rows"])
     if C["rows"]:
-        t[8] = f"=SUM(I8:I{e})"
-        if C["amounts"]:
-            t[15] = f"=SUM(P8:P{e})"
+        for i, key in enumerate(C["keys"]):
+            if key in ("units", "amount"):
+                t[i] = f"=SUM({GL(i + 1)}8:{GL(i + 1)}{e})"
     put(e + 1, t, True, "F6E3DE")
     ws.freeze_panes = "A8"; ws.sheet_view.showGridLines = False
     ws.page_setup.orientation = "landscape"; ws.page_setup.paperSize = ws.PAPERSIZE_A4; ws.page_setup.fitToWidth = 1; ws.page_setup.fitToHeight = 0
@@ -3664,14 +3699,17 @@ def cons_xlsx(C):
     return buf.getvalue()
 
 def cons_table(C):
-    st.dataframe(pd.DataFrame([[cons_cell(v, h[2]) for v, h in zip(r, C["heads"])] for r in C["rows"]] + [[cons_cell(v) for v in cons_total(C)]], columns=[h[0] for h in C["heads"]]), hide_index=True, use_container_width=True)
+    st.dataframe(pd.DataFrame([[cons_cell(v, h[2]) for v, h in zip(r, C["heads"])] for r in C["rows"]] + [[cons_cell(v, h[2]) for v, h in zip(cons_total(C), C["heads"])]], columns=[h[0] for h in C["heads"]]), hide_index=True, use_container_width=True)
 
 def cons_link(C):
-    return report_link("cr", [C["party"], str(C["from"]), str(C["to"]), C["role"], int(C["amounts"])])
+    return report_link("cr", [C["party"], str(C["from"]), str(C["to"]), C["role"], C["show"]])
 
 def cons_from_link(tok, sig):
     v = report_open("cr", tok, sig)
-    return cons_make(v[0], dt.date.fromisoformat(v[1]), dt.date.fromisoformat(v[2]), v[3], bool(v[4])) if v else None
+    if not v:
+        return None
+    show = v[4] if isinstance(v[4], list) else SHARE_K if v[4] else SHARE_K[:-2]   # pehle bheje gaye link mein sirf amount ka haan / na tha
+    return cons_make(v[0], dt.date.fromisoformat(v[1]), dt.date.fromisoformat(v[2]), v[3], show)
 
 def cons_page():
     ss = st.session_state
@@ -3703,8 +3741,16 @@ def cons_page():
                       format_func=lambda k: f"{names[k]}  |  {client_type(names[k], parties)}  |  {cnt[k]} consignment")
     if not pk:
         return
-    amt = st.checkbox("Bhada / amount bhi dikhayein", key="cr_amt", help="Sirf un LR ka jinka bhada yahi client deta hai. Doosri party ka bhada nahi dikhta.")
-    C = cons_make(names[pk], d1, d2, rl, amt, rows)
+    show, own = share_client(names[pk], parties)
+    if ss.get("cr_amt_for") != (pk, "amount" in show) or "cr_amt" not in ss:   # client badla: uski apni setting se shuru
+        ss["cr_amt"], ss["cr_amt_for"] = "amount" in show, (pk, "amount" in show)
+    amt = st.checkbox("Is report mein amount dikhayein", key="cr_amt", help="Shuruaat client ki setting se hoti hai, yahan sirf is baar ke liye badlega. Sirf un LR ka bhada dikhta hai jo yahi client deta hai.")
+    if amt != ("amount" in show):
+        st.warning("Amount is client ki setting se alag hai (sirf is report mein).")
+        show = _share_set([k for k in show if k != "amount"] + (["amount"] if amt else []))
+    hid = [t for k, t in SHARE if k not in show]
+    st.caption(("Client ki apni setting" if own else "Company ka niyam") + " laga hai. " + ("Nahi dikhega: " + ", ".join(hid) + "." if hid else "Sab kuch dikhega.") + " Badalna ho to: Parties page.")
+    C = cons_make(names[pk], d1, d2, rl, show, rows)
     if not C["n"]:
         st.info(f"{names[pk]} ka {led_period(C)} mein koi consignment nahi hai."); return
     for col_, t, v in zip(st.columns(4), ("Consignment", "Units", "Weight", "Truck mein loaded"), (C["n"], f"{C['units']:g}", C["kg"] or "-", f"{C['loaded']} / {C['n']}")):
@@ -3717,7 +3763,7 @@ def cons_page():
     with c:
         print_button(pdf, "🖨️ Print", "pcons")
     msg = "\n".join([f"Namaste {C['party']},", "", f"{cfg('COMPANY_NAME')} - Consignment Report", f"Period: {led_period(C)}", f"Total consignment: {C['n']}"]
-                    + ([f"Units: {C['units']:g}"] if C["units"] else []) + ([f"Weight: {C['kg']}"] if C["kg"] else []) + ([f"Amount: Rs {inr(C['total'])}"] if amt else []))
+                    + ([f"Units: {C['units']:g}"] if C["units"] and "units" in show else []) + ([f"Weight: {C['kg']}"] if C["kg"] and "weight" in show else []) + ([f"Amount: Rs {inr(C['total'])}"] if amt else []))
     wa_ui("cr_", pk, C["party"], rows, msg, cons_link(C), pdf, xls, name)
 
 # ---------- QR viewer: QR scan karne par LR / bill khulta hai (password ke bina, sirf signed link se) ----------
@@ -4280,12 +4326,18 @@ if page == "Company Details":
               ] + [(k, l) for k, l, _ in BANK_FIELDS]
     with st.form("company"):
         vals = {k: st.text_input(lab, value=cfg(k), key="cfg_" + k) for k, lab in FIELDS}
+        st.markdown("**📋 Details sharing protocol: Consignment Report mein client ko kya dikhana hai**")
+        _now = share_company()
+        for _i in range(0, len(SHARE), 3):
+            for _c, (_k, _t) in zip(st.columns(3), SHARE[_i:_i + 3]):
+                vals["_" + _k] = _c.checkbox(_t, value=_k in _now, key="cfg_sh_" + _k)
+        st.caption("Ye un sab clients par lagta hai jinki Parties page par apni setting nahi hai.")
         logo = st.file_uploader("Logo (png/jpg)", type=["png", "jpg", "jpeg"])
         stamp_up = st.file_uploader("Rubber stamp (png/jpg) - bill par lagega", type=["png", "jpg", "jpeg"])
         sign_up = st.file_uploader("Digital signature (png/jpg) - LR aur bill par lagega", type=["png", "jpg", "jpeg"])
         if st.form_submit_button("💾 Save Company Details", use_container_width=True, type="primary"):
             try:
-                cfg_save({k: v.strip() for k, v in vals.items()})
+                cfg_save({**{k: v.strip() for k, v in vals.items() if not k.startswith("_")}, "REPORT_SHARE": ",".join(k for k in SHARE_K if vals["_" + k])})
                 for up, path, ink, mw in ((logo, LOGO, None, 700), (stamp_up, STAMP, (88, 60, 185), 900), (sign_up, SIGN, (20, 50, 200), 700)):
                     if up is not None:
                         data = up.getvalue()
