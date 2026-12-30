@@ -16,6 +16,11 @@ TRUCK REPORT (naya)
 - PDF, Excel aur Print. "Bhada / amount dikhayein" hata dein to report bina rate ke banegi (driver ko dene ke liye).
 - Galti se chadhi LR neeche se utaar sakte hain.
 
+PARTY PAYMENT REPORT
+- Menu > Party Payment Report: har party ka kul rakam, kitna aaya, kitna baaki, aakhri payment. Aaj tak ka, ya Daily / Weekly / Monthly.
+- Party chunein to LR-wise aaya / baaki dikhta hai. Payment sabse purani baaki LR mein pehle katta hai.
+- Payment aur purana bakaya yahin se bhi likh sakte hain. Hisab Party Ledger wala hi hai.
+
 CONSIGNMENT REPORT
 - Menu > Consignment Report: samay, client ka type (Individual / Corporate) aur client chunein. PDF, Excel, Print, WhatsApp Web.
 - GST number wali party Corporate maani jaati hai, baaki Individual. Parties page par badal sakte hain.
