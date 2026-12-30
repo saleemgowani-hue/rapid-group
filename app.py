@@ -3353,7 +3353,7 @@ def ledger_xlsx(L):
 
 # ---- ledger ka signed link (party bina password sirf apna yahi khaata dekh sakti hai) ----
 def _led_sig(tok):
-    return base64.urlsafe_b64encode(hmac.new(_qr_secret() + b"/ledger", tok.encode(), hashlib.sha256).digest()[:15]).decode()
+    return base64.urlsafe_b64encode(hmac.new(_qr_secret() + b"/ledger/" + TABLE.encode() + b"/", tok.encode(), hashlib.sha256).digest()[:15]).decode()
 
 def ledger_link(L, every):
     if not _sb():
