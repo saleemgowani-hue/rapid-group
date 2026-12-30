@@ -131,7 +131,7 @@ def cfg_save(vals):
 def lr_pack(d):
     o = {k: str(d.get(k, "") or "") for k in KEYS + ["date", "ftype", "mode", "bill_kind", "wunit", "runit", "load_date"]}
     o["sign"] = bool(d.get("sign", True)); o["items"] = d.get("items") or []; o["docs"] = d.get("docs") or []
-    for k in ("bill", "billed_in"):   # billed_in: ye LR kisi doosri LR ke bill mein juda hai
+    for k in ("bill", "billed_in", "branch", "by", "upd_by"):   # billed_in: ye LR kisi doosri LR ke bill mein juda hai
         if d.get(k):
             o[k] = d[k]
     return o
@@ -146,8 +146,77 @@ def finish(d):
     d["invoice"], d["value"], d["eway"] = uniq("inv"), uniq("value"), uniq("eway")
     return d
 
-def lr_all():
-    """Saare saved LR, sabse naya pehle."""
+# ---------- USERS aur BRANCHES ----------
+# Admin: sab branch dekhta / badalta hai aur users banata hai. User: sirf apni branch.
+USERS_KEY = "__USERS_PASSWORD__"   # naam mein PASSWORD hai, isliye backup file mein kabhi nahi jaata
+BRANCH_KEY = "__BRANCHES__"
+NOBODY = "__none__"
+HO = "HO"                          # purana saara data (jismein branch nahi likhi) isi branch ka maana jaata hai
+
+@st.cache_data(ttl=15, show_spinner=False)
+def _kv_soft(key):
+    """Baar baar padhi jaane wali chhoti rows (users, branches, parties)."""
+    return kv_get(key)
+
+def users_get():
+    """{user id: {name, branch, admin, on, pw}}. Abhi tak ek hi password tha to wahi 'admin' ka password hai."""
+    u = json.loads(_kv_soft(USERS_KEY) or "{}")
+    if not u:
+        old = pw_get()
+        if old:
+            u = {"admin": {"name": "Admin", "branch": HO, "admin": True, "on": True, "pw": old, "old": True}}
+    return u
+
+def users_put(u):
+    kv_set(USERS_KEY, json.dumps({k: {a: b for a, b in v.items() if a != "old"} for k, v in u.items()}, ensure_ascii=False)); _kv_soft.clear()
+
+def branches():
+    """{code: {name, lr_prefix, bill_prefix}} - Head Office hamesha."""
+    b = json.loads(_kv_soft(BRANCH_KEY) or "{}")
+    return {HO: {"name": "Head Office", **(b.get(HO) or {})}, **{k: v for k, v in b.items() if k != HO}}
+
+def branch_name(code):
+    return (branches().get(code) or {}).get("name") or code
+
+def branch_of(x):
+    """LR (branch) ya payment / register entry (br) kis branch ki hai."""
+    return str((x or {}).get("branch") or (x or {}).get("br") or HO)
+
+def cur_user():
+    ss = st.session_state
+    if not ss.get("auth"):
+        return None
+    uid = ss.get("uid"); u = users_get().get(uid)
+    if not u or not u.get("on", True) or str(u.get("pw"))[-12:] != ss.get("pw_mark"):
+        return {"id": uid, "branch": NOBODY, "admin": False}   # ID band / password badla: agla click bhi kuch na dikhaye, na badle
+    return dict(u, id=uid)
+
+def is_admin():
+    return bool((cur_user() or {}).get("admin"))
+
+def is_super():   # Backup page isi naam se poochta hai
+    return is_admin()
+
+def cur_scope():
+    """Kis branch ka data dikhana hai. None = sab."""
+    ss = st.session_state
+    if "_view_scope" in ss:       # party ko bheja gaya link: jis branch se bana tha wahi
+        return ss["_view_scope"]
+    u = cur_user()
+    if not u:
+        return None               # LR ka QR (signed link) - login nahi hota
+    return (ss.get("adm_branch") or None) if u.get("admin") else str(u.get("branch") or HO)
+
+def my_branch():
+    """Nayi entry kis branch mein jaayegi."""
+    return cur_scope() or HO
+
+def form_branch():
+    return (st.session_state.get("f_branch") or my_branch()) if is_admin() else my_branch()
+
+@st.cache_data(ttl=5, show_spinner=False)
+def _lr_rows():
+    """Saari branch ki LR: [(data, updated)]. 5 second yaad, save par turant taaza."""
     sb = _sb()
     rows = []
     if sb:
@@ -158,28 +227,40 @@ def lr_all():
             part = r.json(); rows += part
             if len(part) < 1000:
                 break
-        rows = [x for x in rows if not str(x.get("lr_no", "")).startswith("__")]
-    else:
-        with db() as c:
-            rows = [{"data": a, "updated": b} for a, b in c.execute("select data, updated from lr order by updated desc, id desc")]
+        return [(x["data"], x.get("updated") or "") for x in rows if not str(x.get("lr_no", "")).startswith("__")]
+    with db() as c:
+        return [(a, b or "") for a, b in c.execute("select data, updated from lr order by updated desc, id desc")]
+
+def lr_everyone():
+    """Sab branch ki LR - sirf number, duplicate aur admin ke kaam ke liye. Screen par hamesha lr_all()."""
     out = []
-    for x in rows:
-        d = finish(json.loads(x["data"])); d["_updated"] = x.get("updated") or ""
+    for data, upd in _lr_rows():
+        d = finish(json.loads(data)); d["_updated"] = upd
         out.append(d)
     return out
+
+def lr_all():
+    """Saved LR jo is user ko dikhni chahiye, sabse naya pehle."""
+    sc = cur_scope()
+    return [d for d in lr_everyone() if sc is None or branch_of(d) == sc]
 
 def _norm_no(no):
     return str(no or "").strip().upper()
 
 def lr_exists(no):
+    """Kisi bhi branch mein ye number hai?"""
+    _lr_rows.clear()
+    return _lr_any(no) is not None
+
+def _lr_any(no):
     n = _norm_no(no)
-    return bool(n) and any(_norm_no(x["lr_no"]) == n for x in lr_all())
+    return next((x for x in lr_everyone() if _norm_no(x["lr_no"]) == n), None) if n else None
 
 @st.cache_data(ttl=60, show_spinner=False)
 def lr_numbers():
     """Live duplicate warning ke liye saved LR numbers (1 min cache, save par turant refresh)."""
     try:
-        return {_norm_no(x["lr_no"]) for x in lr_all()}
+        return {_norm_no(x["lr_no"]) for x in lr_everyone()}
     except Exception:
         return set()
 
@@ -192,39 +273,61 @@ def lr_get(no):
         return None
 
 
-def lr_save(d, remember=True):
-    """Naya LR jodta hai ya wahi LR number ho to usi ko update karta hai."""
-    if "bill" not in d or "billed_in" not in d:   # LR edit karne par uska bill / bill ka link na mite
-        old = lr_get(d.get("lr_no")) or {}
-        d = dict(d)
-        for k in ("bill", "billed_in"):
-            if k not in d and old.get(k):
-                d[k] = old[k]
+class LRTaken(Exception):
+    pass
+
+def lr_save(d, remember=True, new=False):
+    """Naya LR jodta hai ya wahi LR number ho to usi ko update karta hai. Doosri branch ki LR koi user nahi badal sakta.
+    new=True: number pehle se ho to LRTaken (do branch ek saath wahi number na likh dein)."""
+    d = dict(d); old = _lr_any(d.get("lr_no")) or {}; u = cur_user()
+    if u and u.get("branch") == NOBODY and not u.get("admin"):
+        raise PermissionError("Aapki ID band hai ya password badal gaya hai. Dobara login karein.")
+    if u and not u.get("admin"):
+        if old and branch_of(old) != my_branch():
+            raise PermissionError(f"LR {d.get('lr_no')} doosri branch ki hai, aap use nahi badal sakte.")
+        d["branch"] = my_branch()
+    else:
+        d["branch"] = d.get("branch") or (branch_of(old) if old else my_branch())
+        if old and d["branch"] != branch_of(old) and (old.get("billed_in") or len((old.get("bill") or {}).get("lrs") or []) > 1):
+            raise RuntimeError("Ye LR kai LR wale bill mein hai, isliye iski branch nahi badal sakti.")
+    uid = (u or {}).get("id", "")
+    d["by"], d["upd_by"] = old.get("by") or d.get("by") or uid, uid or d.get("upd_by") or ""
+    for k in ("bill", "billed_in"):   # LR edit karne par uska bill / bill ka link na mite
+        if k not in d and old.get(k):
+            d[k] = old[k]
     data = json.dumps(lr_pack(d), ensure_ascii=False)
     sb = _sb()
     if sb:
         import requests
-        h = dict(sb[1]); h["Prefer"] = "resolution=merge-duplicates"
-        r = requests.post(sb[0] + f"/rest/v1/{TABLE}?on_conflict=lr_no", headers=h, timeout=20,
+        h = dict(sb[1])
+        if not new:
+            h["Prefer"] = "resolution=merge-duplicates"
+        r = requests.post(sb[0] + f"/rest/v1/{TABLE}" + ("" if new else "?on_conflict=lr_no"), headers=h, timeout=20,
                           json={"lr_no": d["lr_no"], "data": data, "updated": dt.datetime.now(dt.timezone.utc).isoformat()})
+        if new and r.status_code == 409:
+            _lr_rows.clear(); raise LRTaken(d["lr_no"])
         _chk(r)
     else:
         now = dt.datetime.now().isoformat()
         with db() as c:
+            if new and c.execute("select 1 from lr where lr_no=?", (d["lr_no"],)).fetchone():
+                raise LRTaken(d["lr_no"])
             c.execute("insert into lr(lr_no,data,created,updated) values(?,?,?,?) "
                       "on conflict(lr_no) do update set data=excluded.data, updated=excluded.updated", (d["lr_no"], data, now, now))
+    _lr_rows.clear()
     if remember:
         remember_parties(d)
     lr_numbers.clear(); party_names.clear(); place_names.clear()
 
 def next_lr_no():
-    pre = cfg("LR_PREFIX")
+    """Is branch ka agla number. Branch ka apna prefix ho to uski alag ginti."""
+    pre = (branches().get(form_branch()) or {}).get("lr_prefix") or cfg("LR_PREFIX")
     try:
         start = int(cfg("LR_START") or 1)
     except ValueError:
         start = 1
     try:
-        nums = [int(m.group(1)) for x in lr_all() if (m := re.fullmatch(re.escape(pre) + r"(\d+)", x["lr_no"]))]
+        nums = [int(m.group(1)) for x in lr_everyone() if (m := re.fullmatch(re.escape(pre) + r"(\d+)", x["lr_no"]))]
     except Exception:
         nums = []
     return f"{pre}{max(nums + [start - 1]) + 1}"
@@ -312,7 +415,7 @@ def party_rec(name):
 def remember_parties(d):
     """LR save hone par Sender / Receiver / Bill To ke bhare hue khane party list mein yaad rakho."""
     try:
-        p = bill_parties(); changed = False
+        code = branch_of(d); p = parties_of(code, True); changed = False
         for w in WHO:
             nm = str(d.get(w, "") or "").strip()
             if not nm:
@@ -325,7 +428,7 @@ def remember_parties(d):
             if rec != old or _pkey(nm) not in p:
                 p[_pkey(nm)] = rec; changed = True
         if changed:
-            kv_set(PARTY_KEY, json.dumps(p, ensure_ascii=False))
+            parties_put(code, p)
     except Exception:
         pass   # yaad na rahe to bhi LR save ho jaana chahiye
 
@@ -347,7 +450,7 @@ def _party_cb(who):
         ss[place] = rec["city"]
 
 @st.cache_data(ttl=60, show_spinner=False)
-def party_names():
+def _party_names(scope):
     """Dropdown ke liye saved Consignor/Consignee naam: Parties list + purane LR + laptop ki list."""
     seen = {}
     def add(n):
@@ -367,7 +470,7 @@ def party_names():
     return sorted(seen.values(), key=str.upper)
 
 @st.cache_data(ttl=60, show_spinner=False)
-def place_names():
+def _place_names(scope):
     """From / To dropdown ke liye purane LR ki jagah ke naam."""
     seen = {}
     try:
@@ -379,6 +482,13 @@ def place_names():
     except Exception:
         pass
     return sorted(seen.values(), key=str.upper)
+
+def party_names():
+    return _party_names(cur_scope())
+
+def place_names():
+    return _place_names(cur_scope())
+party_names.clear, place_names.clear = _party_names.clear, _place_names.clear
 
 def _place_pick_cb(k):
     ss = st.session_state
@@ -459,6 +569,7 @@ def _blank_form():
             ss[f"f_{p}_{i}"] = ""
     ss["f_ftype"], ss["f_mode"], ss["f_kind"], ss["f_runit"] = "To Pay", "BY ROAD", "Sender", "KG"
     ss["f_date"], ss["f_load_date"], ss["f_sign"] = dt.date.today(), None, True
+    ss["f_branch"] = ss.get("adm_branch") or HO     # sirf admin ke form mein dikhta hai
     for w in WHO:
         ss["_auto_" + w] = {}
 
@@ -470,8 +581,13 @@ def init():
         for k in list(ss.keys()):
             if str(k).startswith("f_"):
                 ss[k] = ss[k]
-    if not ss["f_lr_no"]:
-        ss["f_lr_no"] = next_lr_no()
+    if ss.get("_lr_no_next"):
+        ss["f_lr_no"] = ss["_auto_no"] = ss.pop("_lr_no_next")
+    if ss.get("f_branch") not in branches():
+        ss["f_branch"] = HO
+    # khaali ho, ya apne aap diya number is beech doosri branch le chuki ho: agla number
+    if not ss["f_lr_no"] or (not ss.get("edit_lr") and ss["f_lr_no"] == ss.get("_auto_no") and _norm_no(ss["f_lr_no"]) in lr_numbers()):
+        ss["f_lr_no"] = ss["_auto_no"] = next_lr_no()
 
 def _state_code(name):
     t = re.sub(r"[^a-z]", "", str(name or "").lower())
@@ -1176,13 +1292,22 @@ def save_current(d, auto=False):
         return False
     try:
         if lr_exists(no) and ss.get("edit_lr") != no:
+            if no == ss.get("_auto_no"):
+                raise LRTaken(no)
             ss["msg2"] = ("error", f"LR {no} pehle se saved hai, naya save nahi hua. LR number badlein, ya 'Saved LR' se use edit karein.")
             return False
         was = ss.get("edit_lr") == no
-        lr_save(d)
+        lr_save(d, new=not was)
         ss["edit_lr"] = no
         ss["msg2"] = ("success", f"LR {no} " + ("update ho gaya." if was else "save ho gaya."))
         return True
+    except LRTaken:
+        if no == ss.get("_auto_no"):
+            ss["_lr_no_next"] = next_lr_no()
+            ss["msg2"] = ("warning", f"LR number {no} abhi abhi kisi aur ne le liya. Naya number {ss['_lr_no_next']} laga diya hai - Save dobara dabayein.")
+        else:
+            ss["msg2"] = ("error", f"LR {no} pehle se saved hai. Doosra number daalein.")
+        return False
     except Exception as e:
         ss["msg2"] = ("error", f"LR save nahi hua: {e}")
         return False
@@ -1220,6 +1345,7 @@ def edit_lr_cb(d):
             ss["f_" + k] = dt.date.fromisoformat(str(d.get(k)))
         except ValueError:
             ss["f_" + k] = dt.date.today() if k == "date" else None
+    ss["f_branch"] = branch_of(d)
     ss["edit_lr"] = d["lr_no"]
     ss["page"] = "Naya LR"
 
@@ -1349,32 +1475,53 @@ def kv_set(key, val):
         c.execute("insert or replace into settings values(?,?)", (key, val))
 
 PARTY_KEY = "__BILL_PARTIES__"
-def bill_parties():
-    try:
-        return json.loads(kv_get(PARTY_KEY) or "{}")
-    except Exception:
-        return {}
+def _party_row(code):
+    return PARTY_KEY if code == HO else f"{PARTY_KEY}{code}"
 
-def bill_party_save(name, addr, gstin, state, tax):
+def parties_of(code, fresh=False):
+    """Ek branch ki party list."""
+    return json.loads((kv_get if fresh else _kv_soft)(_party_row(code)) or "{}")
+
+def parties_put(code, p):
+    kv_set(_party_row(code), json.dumps(p, ensure_ascii=False)); _kv_soft.clear(); party_names.clear(); place_names.clear()
+
+def bill_parties():
+    """Is user ki branch ki parties; admin 'Sabhi branch' par ho to sabki."""
+    sc = cur_scope(); out = {}
+    try:
+        for c in ([sc] if sc else list(branches())[::-1]):
+            out.update(parties_of(c))
+    except Exception:
+        pass
+    return out
+
+def party_codes(key):
+    """Ye party kis kis branch ki list mein hai (badalne / hatane ke liye). Kahin na ho to nayi entry wali branch."""
+    sc = cur_scope()
+    return [sc] if sc else [c for c in branches() if key in parties_of(c)] or [HO]
+
+def bill_party_save(name, addr, gstin, state, tax, code=None):
     if not str(name).strip():
         return
-    p = bill_parties()
+    code = code or my_branch()
+    p = parties_of(code, True)
     rec = dict(p.get(_pkey(name), {}))
     if rec.get("addr") and str(addr).strip() == full_addr(rec.get("addr"), rec.get("city")):
         addr = rec["addr"]
     rec.update({"name": str(name).strip(), "addr": addr, "gstin": str(gstin).strip().upper(), "state": state, "tax": tax})
     p[_pkey(name)] = rec
-    kv_set(PARTY_KEY, json.dumps(p, ensure_ascii=False)); party_names.clear(); place_names.clear()
+    parties_put(code, p)
 
 def bill_party_delete(name):
-    p = bill_parties()
-    if p.pop(_pkey(name), None) is not None:
-        kv_set(PARTY_KEY, json.dumps(p, ensure_ascii=False)); party_names.clear(); place_names.clear()
+    for c in party_codes(_pkey(name)):
+        p = parties_of(c, True)
+        if p.pop(_pkey(name), None) is not None:
+            parties_put(c, p)
 
 def bill_numbers(skip_lr=None, rows=None):
     out = {}
     try:
-        for x in (rows if rows is not None else lr_all()):
+        for x in (rows if rows is not None else lr_everyone()):
             b = x.get("bill") or {}
             if b.get("inv_no") and _norm_no(x["lr_no"]) != _norm_no(skip_lr):
                 out[_norm_no(b["inv_no"])] = x["lr_no"]
@@ -1382,8 +1529,10 @@ def bill_numbers(skip_lr=None, rows=None):
         pass
     return out
 
-def next_bill_no():
-    pre = cfg("BILL_PREFIX", "INV/")
+def next_bill_no(code=HO):
+    own = (branches().get(code) or {}).get("bill_prefix") or ""          # branch ka apna prefix ho to alag ginti
+    pres = [str(b.get("bill_prefix") or "").upper() for b in branches().values() if b.get("bill_prefix")]
+    pre = own or cfg("BILL_PREFIX", "INV/")
     try:
         start = int(cfg("BILL_START", "1") or 1)
     except ValueError:
@@ -1391,6 +1540,8 @@ def next_bill_no():
     best = None   # sabse bada (aakhri) bill number - prefix chahe jo ho
     for k in bill_numbers():
         m = re.search(r"(\d+)$", k)
+        if m and (k[:m.start()] != own.upper() if own else k[:m.start()] in pres):
+            continue
         if m and (best is None or int(m.group(1)) > best[0]):
             best = (int(m.group(1)), k[:m.start()], len(m.group(1)))
     if best is None or best[0] < start:
@@ -1483,7 +1634,7 @@ def bill_defaults(d):
     """LR se bill ke shuru ke details."""
     ln = lr_line(d)
     qty, descr = ln["qty"], ln["descr"]
-    return {"lines": [ln], "lrs": [str(d.get("lr_no", ""))], "inv_no": next_bill_no(), "inv_date": str(dt.date.today()),
+    return {"lines": [ln], "lrs": [str(d.get("lr_no", ""))], "inv_no": next_bill_no(branch_of(d)), "inv_date": str(dt.date.today()),
             "bill_to": BT_KIND.get(d.get("bill_kind"), "Consignor"), "buyer": d.get("billto") or d.get("consignor", ""), "ship_same": True, "shipto": d.get("consignee", ""),
             "dn": d.get("lr_no", ""), "dn_date": str(d.get("date", "")), "disp_doc": d.get("lr_no", ""),
             "through": "BY TRUCK", "dest": d.get("to", ""), "vehicle": d.get("truck", ""),
@@ -1923,6 +2074,7 @@ def save_bill(d, b, auto=False):
         ss["bmsg"] = ("error", "Invoice No zaroori hai."); return False
     if not str(b.get("buyer", "")).strip():
         ss["bmsg"] = ("error", "Buyer (Bill to) ka naam zaroori hai."); return False
+    _lr_rows.clear()
     used = bill_numbers(skip_lr=d["lr_no"])
     if _norm_no(b["inv_no"]) in used:
         ss["bmsg"] = ("error", f"Invoice No {b['inv_no']} pehle se LR {used[_norm_no(b['inv_no'])]} ke bill mein hai. Bill save nahi hua.")
@@ -1947,10 +2099,10 @@ def save_bill(d, b, auto=False):
                 od = lr_get(o)
                 if od and od.get("billed_in"):
                     od = dict(od); od["billed_in"] = None; lr_save(od)
-        bill_party_save(b["buyer"], b.get("buyer_addr", ""), b.get("buyer_gstin", ""), b.get("buyer_state", ""), b.get("tax", "NONE"))
+        bill_party_save(b["buyer"], b.get("buyer_addr", ""), b.get("buyer_gstin", ""), b.get("buyer_state", ""), b.get("tax", "NONE"), branch_of(d))
         if not b.get("ship_same", True):
             old = bill_parties().get(_pkey(b.get("shipto", "")), {})
-            bill_party_save(b.get("shipto", ""), b.get("ship_addr", ""), b.get("ship_gstin", ""), b.get("ship_state", ""), old.get("tax", "NONE"))
+            bill_party_save(b.get("shipto", ""), b.get("ship_addr", ""), b.get("ship_gstin", ""), b.get("ship_state", ""), old.get("tax", "NONE"), branch_of(d))
         ss["bmsg"] = ("success", f"Bill {b['inv_no']} (LR {', '.join(lrs)}) save ho gaya.")
         return True
     except Exception as e:
@@ -2115,7 +2267,7 @@ def bill_page():
         st.caption(f"Is LR ka bill {d['bill'].get('inv_no')} pehle se bana hai - badlaav karke dobara save/download kar sakte hain.")
     # kai LR ka ek bill: wahi LR jinka apna bill nahi hai aur jo kisi aur bill mein nahi judi
     def _free(r):
-        if r["lr_no"] == d["lr_no"] or r.get("bill"):
+        if r["lr_no"] == d["lr_no"] or r.get("bill") or branch_of(r) != branch_of(d):   # ek bill = ek hi branch ki LR
             return False
         bi_ = r.get("billed_in") or {}
         return not bi_ or _norm_no(bi_.get("lr")) == _norm_no(d["lr_no"])
@@ -2131,7 +2283,7 @@ def bill_page():
     c1, c2 = st.columns(2)
     c1.text_input("Invoice No.", key="b_inv_no")
     c2.date_input("Bill Date", key="b_inv_date", format="DD-MM-YYYY")
-    used = bill_numbers(skip_lr=d["lr_no"], rows=rows)
+    used = bill_numbers(skip_lr=d["lr_no"])
     if _norm_no(ss["b_inv_no"]) in used:
         st.warning(f"⚠️ Invoice No {ss['b_inv_no']} pehle se LR {used[_norm_no(ss['b_inv_no'])]} ke bill mein hai! Doosra number daalein.")
 
@@ -2244,19 +2396,20 @@ def _pt_save_cb():
         ss["ptmsg"] = ("error", f"GSTIN {g} sahi nahi lag raha (15 akshar, jaise 24ABCDE1234F1Z5)."); return
     old = ss.get("pt_pick")
     try:
-        p = bill_parties()
-        rec = dict(p.get(old) or p.get(_pkey(nm)) or {})
-        if old and old not in ("__new__", _pkey(nm)):   # naam badla
-            p.pop(old, None)
-        code = state_of(g)[0]
-        rec.update(name=nm, addr=str(ss.get("pt_addr", "")).strip(), gstin=g, tax=ss.get("pt_tax", "NONE"), mob=str(ss.get("pt_mob", "")).strip(),
-                   mob2=str(ss.get("pt_mob2", "")).strip(), city=str(ss.get("pt_city", "")).strip(), ctype=ss.get("pt_ctype", ""), state=code if code in GST_STATES else ss.get("pt_state", ""))
-        if ss.get("pt_rule") == "client":
-            rec["share"] = [x for x in SHARE_K if ss.get("pt_sh_" + x)]
-        else:   # company ka niyam: baad mein niyam badle to is client par bhi badlega
-            rec.pop("share", None)
-        p[_pkey(nm)] = rec
-        kv_set(PARTY_KEY, json.dumps(p, ensure_ascii=False)); party_names.clear(); place_names.clear()
+        for c in party_codes(old if old and old != "__new__" else _pkey(nm)):
+            p = parties_of(c, True)
+            rec = dict(p.get(old) or p.get(_pkey(nm)) or {})
+            if old and old not in ("__new__", _pkey(nm)):   # naam badla
+                p.pop(old, None)
+            code = state_of(g)[0]
+            rec.update(name=nm, addr=str(ss.get("pt_addr", "")).strip(), gstin=g, tax=ss.get("pt_tax", "NONE"), mob=str(ss.get("pt_mob", "")).strip(),
+                       mob2=str(ss.get("pt_mob2", "")).strip(), city=str(ss.get("pt_city", "")).strip(), ctype=ss.get("pt_ctype", ""), state=code if code in GST_STATES else ss.get("pt_state", ""))
+            if ss.get("pt_rule") == "client":
+                rec["share"] = [x for x in SHARE_K if ss.get("pt_sh_" + x)]
+            else:   # company ka niyam: baad mein niyam badle to is client par bhi badlega
+                rec.pop("share", None)
+            p[_pkey(nm)] = rec
+            parties_put(c, p)
         ss["ptmsg"] = ("success", f"Party '{nm}' save ho gayi. Ab LR aur Bill mein iska mobile, address aur GSTIN apne aap aayega.")
         ss["pt_pick"] = _pkey(nm)
     except Exception as e:
@@ -2351,7 +2504,7 @@ def reg_rows(include_saved=True):
         except Exception:
             pass
     for i, m in enumerate(reg_manual()):
-        if _norm_no(m.get("lr_no")) in seen:
+        if _norm_no(m.get("lr_no")) in seen or (cur_scope() and branch_of(m) != cur_scope()):
             continue
         out.append(dict(m, src="Form", idx=i)); seen.add(_norm_no(m.get("lr_no")))
     def k(r):
@@ -2463,7 +2616,7 @@ def _reg_add_cb():
     rows = reg_manual()
     rows.append({"date": str(ss["rg_date"]), "lr_no": no, "consignor": str(ss.get("rg_cnor", "")).strip(),
                  "consignee": str(ss.get("rg_cnee", "")).strip(), "frm": str(ss.get("rg_frm", "")).strip(),
-                 "to": str(ss.get("rg_place_to", "")).strip(), "truck": str(ss.get("rg_truck", "")).strip().upper()})
+                 "to": str(ss.get("rg_place_to", "")).strip(), "truck": str(ss.get("rg_truck", "")).strip().upper(), "br": my_branch()})
     try:
         reg_manual_save(rows)
         ss["rgmsg"] = ("success", f"LR {no} register mein jud gayi.")
@@ -2814,6 +2967,10 @@ def reports_page():
     k1.metric("Kul LR", len(rows)); k2.metric("Total", f"₹ {inr(fr)}"); k3.metric("Received", f"₹ {inr(adv)}"); k4.metric("Balance", f"₹ {inr(fr - adv)}")
     if not rows:
         st.info("Is samay mein koi LR nahi bani.")
+    if rows and cur_scope() is None and len(branches()) > 1:
+        st.markdown("**🏢 Branch-wise**")
+        st.dataframe(pd.DataFrame([{"Branch": v["name"], "No. of LR": len(x), "Total": inr(sum(map(lr_total, x))), "Received": inr(sum(map(lr_received, x))), "Balance": inr(sum(map(lr_balance, x)))}
+                                   for k, v in branches().items() for x in [[r for r in rows if branch_of(r) == k]]]), hide_index=True, use_container_width=True)
     t1, t2, t3 = st.tabs(["📅 Day-wise", "🗓️ Month-wise", "📄 LR list"])
     with t1:
         by = {}
@@ -2838,7 +2995,7 @@ def reports_page():
                        file_name=f"LR_Report_{d_from.strftime('%d-%m-%Y')}_to_{d_to.strftime('%d-%m-%Y')}.xlsx",
                        mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", type="primary", use_container_width=True)
 
-# ---------- Password (login ID nahi, sirf password) ----------
+# ---------- Login: User ID + password ----------
 import secrets as _secrets
 
 def _pw_hash(pw, salt=None):
@@ -2866,24 +3023,6 @@ def pw_get():
         r = c.execute("select v from settings where k='APP_PASSWORD_HASH'").fetchone()
     return r[0] if r and r[0] else ""
 
-def pw_set(pw):
-    hv = _pw_hash(pw)
-    sb = _sb()
-    if sb:
-        import requests
-        h = dict(sb[1]); h["Prefer"] = "resolution=merge-duplicates"
-        r = requests.post(sb[0] + f"/rest/v1/{TABLE}?on_conflict=lr_no", headers=h, timeout=20,
-                          json={"lr_no": PW_ROW, "data": hv, "updated": dt.datetime.utcnow().isoformat(timespec="seconds") + "Z"})
-        _chk(r)
-        return
-    with db() as c:
-        c.execute("insert or replace into settings values('APP_PASSWORD_HASH', ?)", (hv,))
-
-def pw_check(pw, stored):
-    """Saved password, ya secrets ka MASTER_PASSWORD (password bhool jaane par)."""
-    master = str(S.get("MASTER_PASSWORD", "")).strip()
-    return bool(pw) and ((stored and _pw_ok(pw, stored)) or (master and hmac.compare_digest(pw, master)))
-
 def _login_header(name, emoji="🚚", logo_file="logo.png"):
     """Login page par beech mein company ka logo aur naam (logo na ho to purana title)."""
     import base64, html as _h
@@ -2901,42 +3040,276 @@ def _login_header(name, emoji="🚚", logo_file="logo.png"):
     st.title(f"{emoji} {name}")
 
 
+def _uid(x):
+    return re.sub(r"[^a-z0-9._-]", "", str(x or "").strip().lower())
+
+@st.cache_resource
+def _login_fails():
+    return {}
+
+def login_try(uid, pw):
+    """(user id, '') ya ('', galti). 5 baar galat ho to 1 minute ruko."""
+    import time
+    uid = _uid(uid); F = _login_fails(); n, till = F.get(uid, (0, 0))
+    if time.time() < till:
+        return "", "Bahut baar galat password dala gaya. 1 minute baad koshish karein."
+    _kv_soft.clear()
+    u = users_get().get(uid)
+    master = str(S.get("MASTER_PASSWORD", "")).strip()
+    if u and u.get("on", True) and pw and (_pw_ok(pw, u.get("pw") or "") or (u.get("admin") and master and hmac.compare_digest(pw.encode(), master.encode()))):
+        F.pop(uid, None)
+        return uid, ""
+    if len(F) > 500:
+        F.clear()
+    F[uid] = (0, time.time() + 60) if n + 1 >= 5 else (n + 1, 0)
+    return "", "User ID ya password galat hai, ya ye ID band hai."
+
+def _signed_in(uid):
+    ss = st.session_state
+    for k in list(ss.keys()):      # pichhle user ka form / list is user ko na dikhe
+        del ss[k]
+    ss["auth"], ss["uid"], ss["pw_mark"] = True, uid, str(users_get()[uid].get("pw"))[-12:]
+
+def logout():
+    for k in list(st.session_state.keys()):
+        del st.session_state[k]
+
 def login_gate():
     ss = st.session_state
-    if ss.get("auth"):
-        return
     try:
-        stored = pw_get()
+        users = users_get()
     except Exception as e:
-        st.error(f"Password check nahi ho paya: {e}")
+        st.error(f"Login check nahi ho paya: {e}")
         st.stop()
+    if ss.get("auth"):
+        u = users.get(ss.get("uid"))
+        if u and u.get("on", True) and str(u.get("pw"))[-12:] == ss.get("pw_mark"):
+            return
+        logout()                  # ID band / hatai gayi, ya password badal gaya
     _login_header(cfg("COMPANY_NAME"), "🚚")
-    if not stored:
-        st.subheader("🔐 Naya password banayein")
-        st.caption("Pehli baar: app ke liye password rakhein. Aage se app kholne par sirf yahi password daalna hoga.")
+    if not users:
+        st.subheader("🔐 Admin banayein")
+        st.caption("Pehli baar: Admin ka User ID aur password rakhein. Baaki users aur branches Admin baad mein andar se banayega.")
         with st.form("pw_new"):
+            uid = st.text_input("Admin User ID", value="admin")
             p1 = st.text_input("Naya password", type="password")
             p2 = st.text_input("Password dobara", type="password")
-            if st.form_submit_button("✅ Password set karein", type="primary", use_container_width=True):
-                if len(p1) < 4:
+            if st.form_submit_button("✅ Admin banayein", type="primary", use_container_width=True):
+                if len(_uid(uid)) < 3:
+                    st.error("User ID kam se kam 3 akshar ka rakhein (a-z, 0-9).")
+                elif len(p1) < 4:
                     st.error("Password kam se kam 4 akshar ka rakhein.")
                 elif p1 != p2:
                     st.error("Dono password ek jaise nahi hain.")
                 else:
                     try:
-                        pw_set(p1); ss["auth"] = True; st.rerun()
+                        users_put({_uid(uid): {"name": "Admin", "branch": HO, "admin": True, "on": True, "pw": _pw_hash(p1)}})
                     except Exception as e:
-                        st.error(f"Password save nahi hua: {e}")
+                        st.error(f"Save nahi hua: {e}")
+                    else:
+                        _signed_in(_uid(uid)); st.rerun()
     else:
-        st.subheader("🔐 Password daalein")
+        st.subheader("🔐 Login")
+        if any(u.get("old") for u in users.values()):
+            st.info("Ab login User ID se hota hai. Admin ka User ID: admin, password: wahi purana.")
         with st.form("pw_login"):
+            uid = st.text_input("User ID")
             p = st.text_input("Password", type="password")
-            if st.form_submit_button("🔓 Kholein", type="primary", use_container_width=True):
-                if pw_check(p, stored):
-                    ss["auth"] = True; st.rerun()
+            if st.form_submit_button("🔓 Login", type="primary", use_container_width=True):
+                ok, err = login_try(uid, p)
+                if ok:
+                    _signed_in(ok); st.rerun()
                 else:
-                    st.error("Password galat hai.")
+                    st.error(err)
     st.stop()
+
+def password_page():
+    ss = st.session_state
+    st.subheader("Apna password badlein")
+    with st.form("pw_change", clear_on_submit=True):
+        old = st.text_input("Purana password", type="password")
+        n1 = st.text_input("Naya password", type="password")
+        n2 = st.text_input("Naya password dobara", type="password")
+        if st.form_submit_button("💾 Password badlein", type="primary", use_container_width=True):
+            try:
+                _kv_soft.clear(); us = users_get(); me = us[ss["uid"]]
+                master = str(S.get("MASTER_PASSWORD", "")).strip()
+                if not (_pw_ok(old, me.get("pw") or "") or (me.get("admin") and master and hmac.compare_digest(old.encode(), master.encode()))):
+                    st.error("Purana password galat hai.")
+                elif len(n1) < 4:
+                    st.error("Naya password kam se kam 4 akshar ka rakhein.")
+                elif n1 != n2:
+                    st.error("Naye dono password ek jaise nahi hain.")
+                else:
+                    me["pw"] = _pw_hash(n1); users_put(us); ss["pw_mark"] = me["pw"][-12:]
+                    st.success("Password badal gaya. Agli baar naya password daalein.")
+            except Exception as e:
+                st.error(f"Password nahi badla: {e}")
+    st.caption("Admin password bhool jaaye to Secrets mein MASTER_PASSWORD = \"koi password\" daalkar Admin ID ke saath usse khol sakta hai." if is_admin()
+               else "Password bhool jaayein to Admin se naya password banwa lein.")
+    st.divider()
+    if st.button("🚪 Logout", use_container_width=True, key="lo2"):
+        logout(); st.rerun()
+
+def _us_load_cb():
+    ss = st.session_state; k = ss.get("us_pick"); u = users_get().get(k) or {}
+    ss["us_id"] = k if u else ""; ss["us_name"] = u.get("name", ""); ss["us_role"] = "Admin" if u.get("admin") else "User"
+    ss["us_branch"] = u.get("branch") if u.get("branch") in branches() else HO
+    ss["us_on"] = bool(u.get("on", True)); ss["us_pw"] = ""
+
+def _us_save_cb():
+    ss = st.session_state
+    try:
+        _kv_soft.clear(); us = users_get(); old = ss.get("us_pick"); new = old == "__new__"
+        uid = _uid(ss.get("us_id")) if new else old
+        pw = str(ss.get("us_pw") or ""); adm = ss.get("us_role") == "Admin"; on = bool(ss.get("us_on"))
+        if len(uid) < 3:
+            ss["usmsg"] = ("error", "User ID kam se kam 3 akshar ka rakhein (a-z, 0-9, bina space)."); return
+        if new and uid in us:
+            ss["usmsg"] = ("error", f"User ID '{uid}' pehle se hai. Doosra rakhein."); return
+        if (new or pw) and len(pw) < 4:
+            ss["usmsg"] = ("error", "Password kam se kam 4 akshar ka rakhein."); return
+        if uid == ss.get("uid") and not (adm and on):
+            ss["usmsg"] = ("error", "Apni khud ki Admin ID ko band ya User nahi bana sakte."); return
+        rec = dict(us.get(uid) or {})
+        rec.update(name=str(ss.get("us_name") or "").strip() or uid, admin=adm, branch=ss.get("us_branch") or HO, on=on)
+        if pw:
+            rec["pw"] = _pw_hash(pw)
+        us[uid] = rec; users_put(us)
+        if uid == ss.get("uid"):
+            ss["pw_mark"] = rec["pw"][-12:]
+        ss["usmsg"] = ("success", f"User '{uid}' save ho gaya ({'Admin - sab branch' if adm else branch_name(rec['branch'])}).")
+        ss["us_pick"] = uid; _us_load_cb()
+    except Exception as e:
+        ss["usmsg"] = ("error", f"Save nahi hua: {e}")
+
+def _us_del_cb():
+    ss = st.session_state; k = ss.get("us_pick")
+    try:
+        if k == ss.get("uid"):
+            ss["usmsg"] = ("error", "Apni khud ki ID nahi hata sakte."); return
+        _kv_soft.clear(); us = users_get()
+        if us.pop(k, None):
+            users_put(us); ss["usmsg"] = ("success", f"User '{k}' hata diya. Uski banayi LR waise hi rahengi.")
+        ss["us_pick"] = "__new__"; _us_load_cb()
+    except Exception as e:
+        ss["usmsg"] = ("error", f"Nahi hata: {e}")
+
+def _br_load_cb():
+    ss = st.session_state; b = branches().get(ss.get("br_pick")) or {}
+    ss["br_name"], ss["br_lr"], ss["br_bill"] = b.get("name", ""), b.get("lr_prefix", ""), b.get("bill_prefix", "")
+
+def _br_save_cb():
+    ss = st.session_state
+    try:
+        _kv_soft.clear(); B = branches(); code = ss.get("br_pick")
+        nm = re.sub(r"\s+", " ", str(ss.get("br_name") or "")).strip()
+        lp, bp = str(ss.get("br_lr") or "").strip().upper(), str(ss.get("br_bill") or "").strip().upper()
+        if not nm:
+            ss["brmsg"] = ("error", "Branch ka naam zaroori hai."); return
+        if code == "__new__":
+            code = f"B{max([int(k[1:]) for k in B if re.fullmatch(r'B[0-9]+', k)] + [0]) + 1}"
+        if any(k != code and v.get("name", "").lower() == nm.lower() for k, v in B.items()):
+            ss["brmsg"] = ("error", f"Branch '{nm}' pehle se hai."); return
+        for v, key, com, what in ((lp, "lr_prefix", "LR_PREFIX", "RGP"), (bp, "bill_prefix", "BILL_PREFIX", "Bill")):
+            if v and v[-1].isdigit():
+                ss["brmsg"] = ("error", f"{what} prefix ke aakhir mein number na rakhein (jaise RGPS, SRT-)."); return
+            if v and (v == str(cfg(com)).strip().upper() or any(k != code and str(x.get(key, "")).upper() == v for k, x in B.items())):
+                ss["brmsg"] = ("error", f"{what} prefix '{v}' pehle se kisi aur ka hai."); return
+        B[code] = {"name": nm, "lr_prefix": lp, "bill_prefix": bp}
+        kv_set(BRANCH_KEY, json.dumps(B, ensure_ascii=False)); _kv_soft.clear()
+        ss["brmsg"] = ("success", f"Branch '{nm}' save ho gayi."); ss["br_pick"] = code; _br_load_cb()
+    except Exception as e:
+        ss["brmsg"] = ("error", f"Save nahi hui: {e}")
+
+def _br_del_cb():
+    ss = st.session_state; code = ss.get("br_pick")
+    try:
+        _kv_soft.clear(); B = branches()
+        if code == HO or code not in B:
+            return
+        n = sum(branch_of(r) == code for r in lr_everyone()); us = [k for k, u in users_get().items() if u.get("branch") == code]
+        p = sum(branch_of(x) == code for x in pay_everyone()) + sum(branch_of(x) == code for x in reg_manual())
+        if n or us or p:
+            ss["brmsg"] = ("error", f"Is branch mein {n} LR, {p} payment / register entry aur {len(us)} user hain, isliye nahi hat sakti."); return
+        B.pop(code); kv_set(BRANCH_KEY, json.dumps(B, ensure_ascii=False)); _kv_soft.clear()
+        if ss.get("adm_branch") == code:
+            ss["_adm_reset"] = True
+        ss["brmsg"] = ("success", "Branch hata di."); ss["br_pick"] = "__new__"; _br_load_cb()
+    except Exception as e:
+        ss["brmsg"] = ("error", f"Nahi hati: {e}")
+
+def users_page():
+    ss = st.session_state
+    st.subheader("👥 Users aur Branches")
+    st.caption("Admin sab branch dekh aur badal sakta hai. User sirf apni branch ki LR, bill, party, payment aur report dekhta aur badalta hai.")
+    B, us = branches(), users_get()
+    st.markdown("#### 🏢 Branches")
+    rows = lr_everyone()
+    st.dataframe(pd.DataFrame([{"Branch": v["name"], "LR prefix": v.get("lr_prefix") or f"{cfg('LR_PREFIX')} (company)", "Bill prefix": v.get("bill_prefix") or f"{cfg('BILL_PREFIX')} (company)",
+                                "Users": sum(1 for u in us.values() if not u.get("admin") and (u.get("branch") or HO) == k), "LR": sum(branch_of(r) == k for r in rows)} for k, v in B.items()]), hide_index=True, use_container_width=True)
+    if ss.get("br_pick") not in ["__new__"] + list(B) or "br_name" not in ss:
+        ss["br_pick"] = "__new__"; _br_load_cb()
+    st.selectbox("Nayi branch jodein ya purani badlein", ["__new__"] + list(B), key="br_pick", on_change=_br_load_cb, format_func=lambda k: "➕ Nayi branch" if k == "__new__" else "✏️ " + B[k]["name"])
+    with st.form("br_form"):
+        st.text_input("Branch ka naam", key="br_name", placeholder="jaise Surat")
+        a, b = st.columns(2)
+        a.text_input("Is branch ka RGP prefix (zaroori nahi)", key="br_lr", placeholder="jaise RGPS")
+        b.text_input("Is branch ka Bill prefix (zaroori nahi)", key="br_bill", placeholder="jaise RG/S/")
+        st.caption("Prefix dene par us branch ke LR / bill ki apni alag ginti chalti hai. Khaali ho to sab branch ek hi ginti se number leti hain.")
+        st.form_submit_button("💾 Branch save karein", type="primary", use_container_width=True, on_click=_br_save_cb)
+    if ss["br_pick"] not in ("__new__", HO):
+        st.button("🗑️ Ye branch hatayein", on_click=_br_del_cb)
+    if "brmsg" in ss:
+        kind, txt = ss.pop("brmsg"); getattr(st, kind)(txt)
+    st.divider()
+    st.markdown("#### 👤 Users")
+    st.dataframe(pd.DataFrame([{"User ID": k, "Naam": u.get("name", ""), "Kaam": "Admin" if u.get("admin") else "User", "Branch": "Sab" if u.get("admin") else branch_name(u.get("branch") or HO),
+                                "Chalu": "Haan" if u.get("on", True) else "Band"} for k, u in us.items()]), hide_index=True, use_container_width=True)
+    if ss.get("us_pick") not in ["__new__"] + list(us) or "us_id" not in ss:
+        ss["us_pick"] = "__new__"; _us_load_cb()
+    st.selectbox("Naya user banayein ya purana badlein", ["__new__"] + list(us), key="us_pick", on_change=_us_load_cb, format_func=lambda k: "➕ Naya user" if k == "__new__" else f"✏️ {k} ({us[k].get('name', '')})")
+    new = ss["us_pick"] == "__new__"
+    with st.form("us_form"):
+        a, b = st.columns(2)
+        a.text_input("User ID (login ke liye)", key="us_id", disabled=not new, placeholder="jaise surat1")
+        b.text_input("Naam", key="us_name")
+        a.selectbox("Branch", list(B), key="us_branch", format_func=lambda k: B[k]["name"])
+        b.radio("Kaam", ["User", "Admin"], key="us_role", horizontal=True, help="Admin ke liye branch ka farak nahi padta, wo sab dekhta hai.")
+        st.text_input("Password" if new else "Naya password (khaali = wahi purana)", key="us_pw", type="password")
+        st.checkbox("ID chalu hai (tick hata dein to login band)", key="us_on")
+        st.form_submit_button("💾 User save karein", type="primary", use_container_width=True, on_click=_us_save_cb)
+    if not new and ss["us_pick"] != ss.get("uid"):
+        sure = st.checkbox("Haan, ye user hatana hai", key="us_sure_" + ss["us_pick"])
+        st.button("🗑️ User hatayein", disabled=not sure, on_click=_us_del_cb)
+    if "usmsg" in ss:
+        kind, txt = ss.pop("usmsg"); getattr(st, kind)(txt)
+
+def _adm_branch_cb():
+    """Admin ne upar branch badli: naye LR ka form bhi usi branch ka."""
+    ss = st.session_state
+    if not ss.get("edit_lr"):
+        ss["f_branch"] = ss.get("adm_branch") or HO
+        _form_branch_cb()
+
+def _form_branch_cb():
+    ss = st.session_state
+    if not ss.get("edit_lr") and ss.get("f_lr_no") == ss.get("_auto_no"):
+        ss["f_lr_no"] = ss["_auto_no"] = next_lr_no()
+
+def user_bar():
+    """Login kaun hai; admin ke liye branch ka chunav (saare page isi par chalte hain)."""
+    ss = st.session_state; u = cur_user(); B = branches()
+    if ss.pop("_adm_reset", False) or ss.get("adm_branch", "") not in [""] + list(B):
+        ss["adm_branch"] = ""
+    a, b = st.columns([4, 1])
+    if u.get("admin"):
+        a.selectbox("🏢 Kis branch ka data?", [""] + list(B), key="adm_branch", on_change=_adm_branch_cb, format_func=lambda k: B[k]["name"] if k else "Sabhi branch")
+    else:
+        a.markdown(f"🏢 Branch: **{branch_name(u.get('branch') or HO)}**")
+    b.caption(f"👤 {u.get('name') or u['id']}")
+    if b.button("🚪 Logout", key="lo1", use_container_width=True):
+        logout(); st.rerun()
 
 # ---------- TRUCK REPORT: truck number se - is truck mein kaun kaun si LR ka maal hai ----------
 def load_day(r):
@@ -3179,7 +3552,7 @@ def ist_today():
     """India ki aaj ki date (online server ki ghadi UTC mein hoti hai)."""
     return (dt.datetime.now(dt.timezone.utc) + dt.timedelta(hours=5, minutes=30)).date()
 
-def pay_all():
+def pay_everyone():
     """Party se mile payment aur purana bakaya ki entries."""
     sb = _sb(); vals = []
     if sb:
@@ -3195,9 +3568,15 @@ def pay_all():
             vals = list(c.execute("select k, v from settings where substr(k, 1, ?) = ?", (len(PAY_PRE), PAY_PRE)))
     return [dict(json.loads(v), id=k) for k, v in vals if str(k).startswith(PAY_PRE) and v]
 
+def pay_all():
+    sc = cur_scope()
+    return [p for p in pay_everyone() if sc is None or branch_of(p) == sc]
+
 def pay_delete(key):
     if not str(key).startswith(PAY_PRE):
         return
+    if key not in [p["id"] for p in pay_all()]:
+        raise PermissionError("Ye entry aapki branch ki nahi hai.")
     sb = _sb()
     if sb:
         import requests
@@ -3381,7 +3760,7 @@ def report_link(kind, vals):
     if not _sb():
         return ""
     exp = ist_today() + dt.timedelta(days=LINK_DAYS)
-    tok = base64.urlsafe_b64encode(json.dumps(vals + [str(exp)], ensure_ascii=False).encode()).decode().rstrip("=")
+    tok = base64.urlsafe_b64encode(json.dumps(vals + [cur_scope() or "", str(exp)], ensure_ascii=False).encode()).decode().rstrip("=")
     return f"{app_url() or LIVE_URL}/?{kind}={tok}&s={_led_sig(tok if kind == 'lg' else kind + ':' + tok)}"
 
 def report_open(kind, tok, sig):
@@ -3397,7 +3776,10 @@ def ledger_link(L, every):
 
 def ledger_from_link(tok, sig):
     v = report_open("lg", tok, sig)
-    return ledger_make(v[0], dt.date.fromisoformat(v[1]), dt.date.fromisoformat(v[2]), bool(v[3])) if v else None
+    if not v:
+        return None
+    st.session_state["_view_scope"] = (v[4] if len(v) > 4 else "") or None
+    return ledger_make(v[0], dt.date.fromisoformat(v[1]), dt.date.fromisoformat(v[2]), bool(v[3]))
 
 def ledger_table(L):
     t = [{"Date": "", "RGP No": "", "Particulars": "Opening Balance", "Type": "", "Debit": "", "Credit": "", "Balance": drcr(L["opening"])}]
@@ -3484,7 +3866,7 @@ def _pay_save_cb(party):
     if amt <= 0:
         ss["ldmsg"] = ("error", "Rakam daalein."); return
     rec = {"party": party, "date": str(ss["pay_date"]), "amount": f"{amt:.2f}", "kind": "due" if ss["pay_kind"].startswith("Purana") else "pay",
-           "mode": ss["pay_mode"], "note": str(ss.get("pay_note", "")).strip()}
+           "mode": ss["pay_mode"], "note": str(ss.get("pay_note", "")).strip(), "br": (ss.get("pay_br") if cur_scope() is None else None) or my_branch(), "by": ss.get("uid", "")}
     try:
         import uuid
         kv_set(PAY_PRE + uuid.uuid4().hex, json.dumps(rec, ensure_ascii=False))
@@ -3505,6 +3887,12 @@ def pay_ui(party, pk, pays):
     st.markdown("#### 💰 Payment ki entry")
     with st.expander(f"➕ {party} se mila payment / purana bakaya likhein"):
         ss.setdefault("pay_date", today)
+        if cur_scope() is None and len(branches()) > 1:   # admin, sabhi branch
+            if ss.get("pay_br_for") != pk or ss.get("pay_br") not in branches():
+                ss["pay_br"], ss["pay_br_for"] = party_codes(pk)[0], pk
+            st.selectbox("Kis branch ke khaate mein?", list(branches()), key="pay_br", format_func=branch_name)
+        else:
+            ss.pop("pay_br", None)
         with st.form("pay_form"):
             a, b = st.columns(2)
             a.selectbox("Kya likhna hai?", ["Payment mila", "Purana bakaya (software se pehle ka)"], key="pay_kind")
@@ -3716,6 +4104,7 @@ def cons_from_link(tok, sig):
     v = report_open("cr", tok, sig)
     if not v:
         return None
+    st.session_state["_view_scope"] = (v[5] if len(v) > 5 else "") or None
     show = v[4] if isinstance(v[4], list) else SHARE_K if v[4] else SHARE_K[:-2]   # pehle bheje gaye link mein sirf amount ka haan / na tha
     return cons_make(v[0], dt.date.fromisoformat(v[1]), dt.date.fromisoformat(v[2]), v[3], show)
 
@@ -4016,6 +4405,8 @@ def form_dict():
     d["date"] = str(ss["f_date"] or dt.date.today()); d["load_date"] = str(ss["f_load_date"] or "")
     d["items"], d["docs"] = _rows(IT, ss["n_items"]), _rows(DC, ss["n_docs"])
     d["weight"], d["wunit"] = parse_wt(d["weight"])
+    if is_admin():
+        d["branch"] = ss.get("f_branch") or HO
     return finish(d)
 
 # ---------- SOFTWARE_ACCESS (Secrets): "on" / "off" - poora software chalu ya band ----------
@@ -4033,6 +4424,8 @@ if not access_on():
     st.stop()
 
 login_gate()
+st.session_state.pop("_view_scope", None)
+user_bar()
 init()
 st.title("🚚 Rapid Group LR")
 st.caption(cfg("COMPANY_NAME"))
@@ -4063,7 +4456,7 @@ def backup_make():
             if not _bk_skip(x.get("lr_no")):
                 out["rows"].append({"lr_no": x["lr_no"], "data": x.get("data") or "", "updated": x.get("updated") or ""})
     else:
-        for d in lr_all():
+        for d in lr_everyone():
             out["rows"].append({"lr_no": d["lr_no"], "data": json.dumps(lr_pack(d), ensure_ascii=False), "updated": d.get("_updated", "")})
     with db() as c:   # Company Details aur baaki settings
         try:
@@ -4148,10 +4541,6 @@ def backup_restore(bk):
                 c.execute("insert or ignore into parties values(?)", (p,))
             except Exception:
                 pass
-    try:
-        _lr_cache().clear()
-    except Exception:
-        pass
     st.cache_data.clear()
     return n
 
@@ -4211,7 +4600,11 @@ def backup_page():
             except Exception as e:
                 st.error(f"Restore nahi ho paya: {e}")
 
-MENU = ["Naya LR", "Saved LR", "🚛 Truck Report", "📦 Consignment Report", "🧾 Bill", "🗂️ Saved Bills", "🏢 Parties", "📗 Party Ledger", "💰 Party Payment Report", "📒 LR Register", "📊 Reports", "Company Details", "💾 Backup", "🔐 Password"]
+MENU = ["Naya LR", "Saved LR", "🚛 Truck Report", "📦 Consignment Report", "🧾 Bill", "🗂️ Saved Bills", "🏢 Parties", "📗 Party Ledger", "💰 Party Payment Report", "📒 LR Register", "📊 Reports", "Company Details", "💾 Backup", "👥 Users / Branches", "🔐 Password"]
+if not is_admin():   # ye page sirf admin ke
+    MENU = [m for m in MENU if m not in ("Company Details", "💾 Backup", "👥 Users / Branches")]
+if st.session_state.get("page") not in MENU:
+    st.session_state["page"] = MENU[0]
 if st.session_state.get("_open_bill_next"):
     open_bill_cb(st.session_state.pop("_open_bill_next"))
 page = st.radio("Menu", MENU, horizontal=True, key="page", label_visibility="collapsed")
@@ -4220,31 +4613,9 @@ if page == "💾 Backup":
     backup_page()
 
 if page == "🔐 Password":
-    st.subheader("Password badlein")
-    with st.form("pw_change", clear_on_submit=True):
-        old = st.text_input("Purana password", type="password")
-        n1 = st.text_input("Naya password", type="password")
-        n2 = st.text_input("Naya password dobara", type="password")
-        if st.form_submit_button("💾 Password badlein", type="primary", use_container_width=True):
-            try:
-                if not pw_check(old, pw_get()):
-                    st.error("Purana password galat hai.")
-                elif len(n1) < 4:
-                    st.error("Naya password kam se kam 4 akshar ka rakhein.")
-                elif n1 != n2:
-                    st.error("Naye dono password ek jaise nahi hain.")
-                else:
-                    pw_set(n1)
-                    st.success("Password badal gaya. Agli baar naya password daalein.")
-            except Exception as e:
-                st.error(f"Password nahi badla: {e}")
-    st.caption("Password bhool jaayein to Streamlit Secrets mein MASTER_PASSWORD = \"koi password\" daalkar usse khol sakte hain, phir yahan naya password rakh dein.")
-    st.divider()
-    if st.button("🚪 Logout", use_container_width=True):
-        st.session_state["auth"] = False
-        st.rerun()
-
-
+    password_page()
+if page == "👥 Users / Branches":
+    users_page()
 if page == "🚛 Truck Report":
     truck_page()
 if page == "📦 Consignment Report":
@@ -4278,6 +4649,8 @@ if page == "Naya LR":
         kind, txt = ss.pop("msg"); getattr(st, kind)(txt)
 
     st.subheader("Parcel Booking (LR)")
+    if is_admin() and len(branches()) > 1:
+        st.selectbox("🏢 Ye LR kis branch ki hai?", list(branches()), key="f_branch", format_func=branch_name, on_change=_form_branch_cb)
     c1, c2 = st.columns(2)
     c1.text_input("RGP No.", key="f_lr_no")
     c2.date_input("Booking Date", key="f_date", format="DD-MM-YYYY")
@@ -4433,7 +4806,8 @@ if page == "Saved LR":
                 return dt.date.fromisoformat(str(x)).strftime("%d-%m-%Y")
             except ValueError:
                 return str(x)
-        df = pd.DataFrame([{"RGP No": r["lr_no"], "Date": _dd(r["date"]), "Sender": r["consignor"], "Receiver": r["consignee"],
+        _adm = is_admin() and len(branches()) > 1
+        df = pd.DataFrame([{"RGP No": r["lr_no"], **({"Branch": branch_name(branch_of(r)), "Kisne banayi": r.get("by", "")} if _adm else {}), "Date": _dd(r["date"]), "Sender": r["consignor"], "Receiver": r["consignee"],
                             "From": r["frm"], "To": r["to"], "Truck": r["truck"], "Units": r["packages"], "Weight": wtxt(r), "Payment": r["ftype"], "Total": money(lr_total(r)),
                             "Balance": money(lr_balance(r)), "Invoice": r["invoice"],
                             "Bill No": (r.get("bill") or r.get("billed_in") or {}).get("inv_no", "")} for r in shown])

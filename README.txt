@@ -5,7 +5,7 @@ LAPTOP PAR CHALANA (Windows)
 1. Python 3.11 ya naya install karein (python.org) - "Add Python to PATH" zaroor tick karein.
 2. ZIP extract karein, run.bat par double-click karein. Pehli baar internet chahiye (2-5 minute).
 3. Notepad khulega: GEMINI_API_KEY daal kar save karein (sirf voice ke liye zaroori).
-4. Browser mein app khulegi - pehli baar apna password banayein.
+4. Browser mein app khulegi - pehli baar Admin ID aur password banayein.
 5. Desktop icon: "Shortcut to Desktop.bat" chalayein.
 Saara data isi folder ki lr.db file mein hai - iska backup lete rahein.
 
@@ -15,6 +15,14 @@ TRUCK REPORT (naya)
 - Phir truck number chunte hi us trip ki saari LR: sender, receiver, sheher, material, units, weight, e-way bill, To Pay.
 - PDF, Excel aur Print. "Bhada / amount dikhayein" hata dein to report bina rate ke banegi (driver ko dene ke liye).
 - Galti se chadhi LR neeche se utaar sakte hain.
+
+USERS AUR BRANCHES
+- Login User ID + password se. Pehli baar Admin ID banti hai (purane software mein: User ID admin, password wahi purana).
+- Admin: Menu > Users / Branches mein branch aur user banata hai, password badalta hai, ID band karta hai. Upar 'Kis branch ka data?' se ek ya sabhi branch dekhta hai.
+- User: sirf apni branch ki LR, bill, party, payment aur report dekhta aur badalta hai. Company Details, Backup aur Users page sirf admin ke hain.
+- Purana saara data Head Office ka maana jaata hai. Admin LR edit karke uski branch badal sakta hai.
+- Branch ko apna RGP / Bill prefix dein to uski alag ginti chalti hai. Na dein to sab branch ek hi ginti se number leti hain.
+- Backup file mein users aur password nahi jaate.
 
 PARTY PAYMENT REPORT
 - Menu > Party Payment Report: har party ka kul rakam, kitna aaya, kitna baaki, aakhri payment. Aaj tak ka, ya Daily / Weekly / Monthly.
