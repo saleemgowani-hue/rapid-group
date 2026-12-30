@@ -16,6 +16,12 @@ TRUCK REPORT (naya)
 - PDF, Excel aur Print. "Bhada / amount dikhayein" hata dein to report bina rate ke banegi (driver ko dene ke liye).
 - Galti se chadhi LR neeche se utaar sakte hain.
 
+CONSIGNMENT REPORT
+- Menu > Consignment Report: samay, client ka type (Individual / Corporate) aur client chunein. PDF, Excel, Print, WhatsApp Web.
+- GST number wali party Corporate maani jaati hai, baaki Individual. Parties page par badal sakte hain.
+- Status: truck mein chadhi ho to "Loaded" aur date, warna "Booked".
+- Bhada tick karne par hi dikhta hai, aur sirf us LR ka jiska bhada wahi client deta hai.
+
 PARTY LEDGER
 - Menu > Party Ledger: Sender, Receiver ya Bill To mein se party chunein, phir Daily / Weekly / Monthly / Apni dates.
 - PDF, Excel, Print. "WhatsApp Web par bhejein": online app mein message ke saath link jaata hai, party usse PDF aur Excel download karti hai (90 din).

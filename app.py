@@ -2226,6 +2226,7 @@ def _pt_load_cb():
     p = bill_parties().get(k) if k and k != "__new__" else None
     ss["pt_name"] = (p or {}).get("name", ""); ss["pt_gstin"] = (p or {}).get("gstin", "")
     ss["pt_mob"] = (p or {}).get("mob", ""); ss["pt_mob2"] = (p or {}).get("mob2", ""); ss["pt_city"] = (p or {}).get("city", "")
+    ss["pt_ctype"] = (p or {}).get("ctype", "") if (p or {}).get("ctype") in CTYPES else ""
     ss["pt_state"] = (p or {}).get("state", "") if (p or {}).get("state") in GST_STATES else ""
     ss["pt_addr"] = (p or {}).get("addr", ""); ss["pt_tax"] = tax_mode((p or {}).get("tax"))
 
@@ -2245,7 +2246,7 @@ def _pt_save_cb():
             p.pop(old, None)
         code = state_of(g)[0]
         rec.update(name=nm, addr=str(ss.get("pt_addr", "")).strip(), gstin=g, tax=ss.get("pt_tax", "NONE"), mob=str(ss.get("pt_mob", "")).strip(),
-                   mob2=str(ss.get("pt_mob2", "")).strip(), city=str(ss.get("pt_city", "")).strip(), state=code if code in GST_STATES else ss.get("pt_state", ""))
+                   mob2=str(ss.get("pt_mob2", "")).strip(), city=str(ss.get("pt_city", "")).strip(), ctype=ss.get("pt_ctype", ""), state=code if code in GST_STATES else ss.get("pt_state", ""))
         p[_pkey(nm)] = rec
         kv_set(PARTY_KEY, json.dumps(p, ensure_ascii=False)); party_names.clear(); place_names.clear()
         ss["ptmsg"] = ("success", f"Party '{nm}' save ho gayi. Ab LR aur Bill mein iska mobile, address aur GSTIN apne aap aayega.")
@@ -2277,7 +2278,7 @@ def parties_page():
     q = st.text_input("🔍 Party dhoondhein", key="pt_q").strip().lower()
     shown = [k for k in keys if not q or q in (" ".join(str(parties[k].get(z, "")) for z in ("name", "gstin", "mob", "mob2", "city"))).lower()]
     if shown:
-        st.dataframe(pd.DataFrame([{"Party": parties[k].get("name", k), "Mobile": parties[k].get("mob", ""), "City": parties[k].get("city", ""), "GSTIN": parties[k].get("gstin", ""),
+        st.dataframe(pd.DataFrame([{"Party": parties[k].get("name", k), "Mobile": parties[k].get("mob", ""), "City": parties[k].get("city", ""), "Client": client_type(k, parties), "GSTIN": parties[k].get("gstin", ""),
                                     "State": GST_STATES.get(parties[k].get("state", ""), ""),
                                     "Address": str(parties[k].get("addr", "")).replace("\n", ", "),
                                     "Bill GST": TAX_OPTS.get(tax_mode(parties[k].get("tax")), "")} for k in shown]),
@@ -2286,7 +2287,7 @@ def parties_page():
     opts = ["__new__"] + keys
     if ss.get("pt_pick") not in opts:
         ss["pt_pick"] = "__new__"; _pt_load_cb()
-    for k_ in ("pt_name", "pt_gstin", "pt_addr", "pt_mob", "pt_mob2", "pt_city", "pt_state"):
+    for k_ in ("pt_name", "pt_gstin", "pt_addr", "pt_mob", "pt_mob2", "pt_city", "pt_state", "pt_ctype"):
         ss.setdefault(k_, "")
     ss.setdefault("pt_tax", "NONE")
     st.selectbox("Nayi party jodein ya purani badlein", opts, key="pt_pick", on_change=_pt_load_cb,
@@ -2300,6 +2301,7 @@ def parties_page():
         a, b = st.columns(2)
         a.text_input("City", key="pt_city")
         b.selectbox("State (GSTIN ho to apne aap)", [""] + list(GST_STATES), key="pt_state", format_func=lambda k: GST_STATES.get(k, "-"))
+        st.radio("Client", [""] + CTYPES, key="pt_ctype", horizontal=True, format_func=lambda k: k or "Apne aap (GST ho to Corporate)")
         st.radio("Bill mein GST", list(TAX_OPTS), key="pt_tax", format_func=lambda k: TAX_OPTS[k], horizontal=True)
         st.form_submit_button("💾 Party save karein", type="primary", use_container_width=True, on_click=_pt_save_cb)
     if ss.get("pt_pick") not in (None, "__new__"):
@@ -3355,21 +3357,28 @@ def ledger_xlsx(L):
 def _led_sig(tok):
     return base64.urlsafe_b64encode(hmac.new(_qr_secret() + b"/ledger/" + TABLE.encode() + b"/", tok.encode(), hashlib.sha256).digest()[:15]).decode()
 
-def ledger_link(L, every):
+def report_link(kind, vals):
+    """kind: lg = ledger, cr = consignment. Laptop ka data internet par nahi hota, isliye wahan link nahi."""
     if not _sb():
-        return ""   # laptop ka data internet par nahi hota
+        return ""
     exp = ist_today() + dt.timedelta(days=LINK_DAYS)
-    tok = base64.urlsafe_b64encode(json.dumps([L["party"], str(L["from"]), str(L["to"]), int(every), str(exp)], ensure_ascii=False).encode()).decode().rstrip("=")
-    return f"{app_url() or LIVE_URL}/?lg={tok}&s={_led_sig(tok)}"
+    tok = base64.urlsafe_b64encode(json.dumps(vals + [str(exp)], ensure_ascii=False).encode()).decode().rstrip("=")
+    return f"{app_url() or LIVE_URL}/?{kind}={tok}&s={_led_sig(tok if kind == 'lg' else kind + ':' + tok)}"
+
+def report_open(kind, tok, sig):
+    """Sahi aur chalu link ho to uski values, warna None."""
+    tok = str(tok)
+    if not hmac.compare_digest(str(sig).encode(), _led_sig(tok if kind == "lg" else kind + ":" + tok).encode()):
+        return None
+    vals = json.loads(base64.urlsafe_b64decode(tok + "=" * (-len(tok) % 4)))
+    return vals[:-1] if ist_today() <= dt.date.fromisoformat(vals[-1]) else None
+
+def ledger_link(L, every):
+    return report_link("lg", [L["party"], str(L["from"]), str(L["to"]), int(every)])
 
 def ledger_from_link(tok, sig):
-    """Sahi aur chalu link ho to ledger, warna None."""
-    if not hmac.compare_digest(str(sig).encode(), _led_sig(str(tok)).encode()):
-        return None
-    party, a, b, every, exp = json.loads(base64.urlsafe_b64decode(tok + "=" * (-len(tok) % 4)))
-    if ist_today() > dt.date.fromisoformat(exp):
-        return None
-    return ledger_make(party, dt.date.fromisoformat(a), dt.date.fromisoformat(b), bool(every))
+    v = report_open("lg", tok, sig)
+    return ledger_make(v[0], dt.date.fromisoformat(v[1]), dt.date.fromisoformat(v[2]), bool(v[3])) if v else None
 
 def ledger_table(L):
     t = [{"Date": "", "RGP No": "", "Particulars": "Opening Balance", "Type": "", "Debit": "", "Credit": "", "Balance": drcr(L["opening"])}]
@@ -3406,6 +3415,49 @@ document.getElementById("b").onclick = function () {{
     const l = document.createElement("a"); l.href = URL.createObjectURL(new Blob([a], {{type: f[1]}})); l.download = f[0];
     document.body.appendChild(l); l.click(); l.remove(); }}, n * 700); }});
 }};</script>""", height=46)
+
+def samay_pick(p):
+    """Daily / Weekly / Monthly / apni dates -> (kab se, kab tak) ya None"""
+    today = ist_today()
+    mode = st.radio("Kis samay ka?", ["Daily", "Weekly", "Monthly", "Apni dates"], index=2, horizontal=True, key=p + "mode")
+    if mode == "Daily":
+        d1 = d2 = st.date_input("Date", value=today, format="DD-MM-YYYY", key=p + "day")
+    elif mode == "Weekly":
+        mon = today - dt.timedelta(days=today.weekday())
+        d1 = st.selectbox("Hafta (Somvaar se Ravivaar)", [mon - dt.timedelta(weeks=i) for i in range(53)], key=p + "week",
+                          format_func=lambda x: f"{x.strftime('%d-%m-%Y')} se {(x + dt.timedelta(days=6)).strftime('%d-%m-%Y')}")
+        d2 = d1 + dt.timedelta(days=6)
+    elif mode == "Monthly":
+        ms = _months(dt.date(today.year - 2, today.month, 1), today)[::-1]
+        d1 = st.selectbox("Mahina", ms, key=p + "month", format_func=lambda x: x.strftime("%B %Y"))
+        d2 = (d1 + dt.timedelta(days=32)).replace(day=1) - dt.timedelta(days=1)
+    else:
+        a, b = st.columns(2)
+        d1 = a.date_input("Kab se", value=today.replace(day=1), format="DD-MM-YYYY", key=p + "from")
+        d2 = b.date_input("Kab tak", value=today, format="DD-MM-YYYY", key=p + "to")
+        if d2 < d1:
+            st.error("'Kab tak' ki date 'Kab se' ke baad honi chahiye."); return None
+    return d1, d2
+
+def wa_ui(p, pk, party, rows, msg, link, pdf, xls, name):
+    """Report party ke WhatsApp par: online link ke saath, ya file khud lagakar."""
+    ss = st.session_state
+    st.markdown("#### 📲 WhatsApp par bhejein")
+    mob = party_rec(party).get("mob") or next((r[w + "_mob"] for r in rows for w in WHO if _pkey(r.get(w)) == pk and r.get(w + "_mob")), "")
+    if ss.get(p + "mob_for") != pk or p + "mob" not in ss:
+        ss[p + "mob"], ss[p + "mob_for"] = mob, pk
+    ph = wa_phone(st.text_input("Party ka WhatsApp number", key=p + "mob", placeholder="9876543210"))
+    if not ph:
+        st.warning("Sahi WhatsApp number daalein (10 ank)."); return
+    url = lambda t: f"https://web.whatsapp.com/send?phone={ph}&text={quote(t)}"
+    if link:
+        full = msg + f"\n\nPDF aur Excel yahan se download karein:\n{link}"
+        a, b = st.columns(2)
+        a.link_button("💻 WhatsApp Web par bhejein", url(full), type="primary", use_container_width=True)
+        b.link_button("📱 Mobile WhatsApp se bhejein", f"https://wa.me/{ph}?text={quote(full)}", use_container_width=True)
+        st.caption(f"Party ki chat message ke saath khulegi, bas Send dabayein. Party link se PDF aur Excel dono download kar legi (link {LINK_DAYS} din chalega, sirf isi report ka).")
+    wa_file_button(pdf, xls, name, url(msg))
+    st.caption("File khud lagani ho to: ye button dono file download karke chat kholta hai. Phir WhatsApp mein 📎 > Document se file chunein, ya Downloads se kheench kar chat mein chhod dein.")
 
 def _pay_save_cb(party):
     ss = st.session_state
@@ -3450,24 +3502,10 @@ def ledger_page():
         ss["ld_party"] = None
     pk = st.selectbox("Party chunein", sorted(names, key=lambda x: names[x].lower()), index=None, key="ld_party", format_func=names.get, placeholder="Naam type karke dhoondhein")
     today = ist_today()
-    mode = st.radio("Kis samay ka?", ["Daily", "Weekly", "Monthly", "Apni dates"], index=2, horizontal=True, key="ld_mode")
-    if mode == "Daily":
-        d1 = d2 = st.date_input("Date", value=today, format="DD-MM-YYYY", key="ld_day")
-    elif mode == "Weekly":
-        mon = today - dt.timedelta(days=today.weekday())
-        d1 = st.selectbox("Hafta (Somvaar se Ravivaar)", [mon - dt.timedelta(weeks=i) for i in range(53)], key="ld_week",
-                          format_func=lambda x: f"{x.strftime('%d-%m-%Y')} se {(x + dt.timedelta(days=6)).strftime('%d-%m-%Y')}")
-        d2 = d1 + dt.timedelta(days=6)
-    elif mode == "Monthly":
-        ms = _months(dt.date(today.year - 2, today.month, 1), today)[::-1]
-        d1 = st.selectbox("Mahina", ms, key="ld_month", format_func=lambda x: x.strftime("%B %Y"))
-        d2 = (d1 + dt.timedelta(days=32)).replace(day=1) - dt.timedelta(days=1)
-    else:
-        a, b = st.columns(2)
-        d1 = a.date_input("Kab se", value=today.replace(day=1), format="DD-MM-YYYY", key="ld_from")
-        d2 = b.date_input("Kab tak", value=today, format="DD-MM-YYYY", key="ld_to")
-        if d2 < d1:
-            st.error("'Kab tak' ki date 'Kab se' ke baad honi chahiye."); return
+    per = samay_pick("ld_")
+    if not per:
+        return
+    d1, d2 = per
     if not pk:
         return
     party = names[pk]
@@ -3487,26 +3525,9 @@ def ledger_page():
     with c:
         print_button(pdf, "🖨️ Print", "pledger")
 
-    st.markdown("#### 📲 WhatsApp par bhejein")
-    mob = party_rec(party).get("mob") or next((r[w + "_mob"] for r in rows for w in WHO if _pkey(r.get(w)) == pk and r.get(w + "_mob")), "")
-    if ss.get("ld_mob_for") != pk or "ld_mob" not in ss:
-        ss["ld_mob"], ss["ld_mob_for"] = mob, pk
-    ph = wa_phone(st.text_input("Party ka WhatsApp number", key="ld_mob", placeholder="9876543210"))
-    if not ph:
-        st.warning("Sahi WhatsApp number daalein (10 ank).")
-    else:
-        msg = "\n".join([f"Namaste {party},", "", f"{cfg('COMPANY_NAME')} - aapka ledger", f"Period: {led_period(L)}", f"Opening: Rs {drcr(L['opening'])}",
-                         f"Debit: Rs {inr(L['dr'])}", f"Credit: Rs {inr(L['cr'])}", f"*Closing Balance: Rs {drcr(L['closing'])}*"])
-        link = ledger_link(L, every)
-        url = lambda t: f"https://web.whatsapp.com/send?phone={ph}&text={quote(t)}"
-        if link:
-            full = msg + f"\n\nPDF aur Excel yahan se download karein:\n{link}"
-            a, b = st.columns(2)
-            a.link_button("💻 WhatsApp Web par bhejein", url(full), type="primary", use_container_width=True)
-            b.link_button("📱 Mobile WhatsApp se bhejein", f"https://wa.me/{ph}?text={quote(full)}", use_container_width=True)
-            st.caption(f"Party ki chat message ke saath khulegi, bas Send dabayein. Party link se PDF aur Excel dono download kar legi (link {LINK_DAYS} din chalega, sirf isi ledger ka).")
-        wa_file_button(pdf, xls, name, url(msg))
-        st.caption("File khud lagani ho to: ye button dono file download karke chat kholta hai. Phir WhatsApp mein 📎 > Document se file chunein, ya Downloads se kheench kar chat mein chhod dein.")
+    msg = "\n".join([f"Namaste {party},", "", f"{cfg('COMPANY_NAME')} - aapka ledger", f"Period: {led_period(L)}", f"Opening: Rs {drcr(L['opening'])}",
+                     f"Debit: Rs {inr(L['dr'])}", f"Credit: Rs {inr(L['cr'])}", f"*Closing Balance: Rs {drcr(L['closing'])}*"])
+    wa_ui("ld_", pk, party, rows, msg, ledger_link(L, every), pdf, xls, name)
 
     st.markdown("#### 💰 Payment ki entry")
     with st.expander(f"➕ {party} se mila payment / purana bakaya likhein"):
@@ -3526,6 +3547,178 @@ def ledger_page():
                              + ("Purana bakaya" if mine[i].get("kind") == "due" else mine[i].get("mode", "")) + f" | {mine[i].get('note', '')}")
             sure = st.checkbox("Haan, ye entry hatani hai", key="pay_sure_" + mine[i]["id"])
             st.button("Entry hatayein", disabled=not sure, on_click=_pay_del_cb, args=(mine[i]["id"],))
+
+# ---------- 📦 CONSIGNMENT REPORT: ek client (Individual / Corporate) ke saare consignment; PDF, Excel, WhatsApp Web ----------
+CTYPES = ["Corporate", "Individual"]
+
+def client_type(name, parties=None):
+    """Parties page par chuna hua; na chuna ho to GST number wali party Corporate, baaki Individual."""
+    r = (bill_parties() if parties is None else parties).get(_pkey(name)) or {}
+    return r.get("ctype") if r.get("ctype") in CTYPES else "Corporate" if r.get("gstin") else "Individual"
+
+def cons_status(r):
+    if tnorm(r.get("truck")):
+        return "Loaded " + dmy(load_day(r))
+    return "Booked"
+
+def cons_make(party, d1, d2, role="", amounts=False, rows=None):
+    """role: consignor / consignee / billto, ya khaali = jisme bhi ye party ho."""
+    rows = lr_all() if rows is None else rows
+    me, byno = _pkey(party), {_norm_no(r["lr_no"]): r for r in rows}
+    out = [r for r in rows if _lr_date(r) and d1 <= _lr_date(r) <= d2 and any(_pkey(r.get(w)) == me for w in ([role] if role else WHO))]
+    out.sort(key=lambda r: (_lr_date(r), r["lr_no"]))
+    heads = [("SN", 22, "c"), ("RGP No", 48, "c"), ("Date", 52, "c"), ("Sender", 98, "l"), ("Receiver", 98, "l"), ("From", 56, "l"), ("To", 60, "l"),
+             ("Goods", 112, "l"), ("Units", 32, "c"), ("Weight", 46, "c"), ("Invoice No", 60, "c"), ("E-way Bill", 66, "c"), ("Truck No", 60, "c"), ("Status", 52, "c")]
+    if amounts:
+        heads += [("Payment", 50, "c"), ("Amount Rs", 52, "r")]
+    body, tot = [], 0.0
+    for i, r in enumerate(out, 1):
+        x = [i, r["lr_no"], _lr_date(r), r["consignor"], r["consignee"], r["frm"], r["to"], goods_txt(r), num(units_txt([r])) or "", wtxt(r), r["invoice"], r["eway"], tnorm(r["truck"]), cons_status(r)]
+        if amounts:   # doosri party ka bhada is client ko nahi dikhta
+            who, a, _ = lr_account(r, byno); mine = _pkey(who) == me
+            tot += a if mine else 0
+            x += [r["ftype"], a if mine else ""]
+        body.append(x)
+    return {"party": party, "from": d1, "to": d2, "role": role, "amounts": amounts, "heads": heads, "rows": body, "n": len(out), "units": num(units_txt(out)),
+            "kg": kg_txt(out), "loaded": sum(1 for r in out if tnorm(r["truck"])), "total": round(tot, 2)}
+
+def cons_name(C):
+    return led_name(C).replace("Ledger_", "Consignment_", 1)
+
+def cons_cell(v, kind=""):
+    if kind == "r":
+        return v if isinstance(v, str) else inr(v)
+    return v.strftime("%d-%m-%Y") if isinstance(v, dt.date) else f"{v:g}" if isinstance(v, float) and v == int(v) else inr(v) if isinstance(v, float) else str(v)
+
+def cons_total(C):
+    t = ["", "TOTAL", "", f"{C['n']} consignment", "", "", "", "", C["units"] or "", C["kg"], "", "", "", ""]
+    return t + (["", inr(C["total"])] if C["amounts"] else [])
+
+def cons_pdf(C):
+    from reportlab.lib import colors
+    from reportlab.lib.styles import ParagraphStyle
+    from reportlab.platypus import Paragraph, SimpleDocTemplate, Spacer, Table, TableStyle
+    GREEN, SOFT = colors.HexColor("#1B5E3A"), colors.HexColor("#EEF5F0")
+    def P(s, sz=7.6, al=0, col=colors.black, bold=False):
+        f = indic(s) or ("Ari-B" if bold else "Ari")
+        return Paragraph(esc(s), ParagraphStyle("p", fontName=f, fontSize=sz * (0.88 if indic(s) else 1), leading=sz * 1.22, alignment=al, textColor=col, shaping=1 if indic(s) else 0, splitLongWords=1))
+    W = 814; AL = {"l": 0, "c": 1, "r": 2}
+    who = led_who(C)
+    el = [P(cfg("COMPANY_NAME"), 17, 1, colors.HexColor("#8E3B2A"), True), Spacer(1, 6), P(cfg("COMPANY_ADDRESS"), 8, 1), P(f"Mob: {cfg('MOBILES')}  |  Email: {cfg('EMAIL')}", 8, 1), Spacer(1, 5),
+          Table([[P("CONSIGNMENT REPORT", 11, 1, colors.white, True)]], colWidths=[W], style=[("BACKGROUND", (0, 0), (-1, -1), GREEN), ("BOTTOMPADDING", (0, 0), (-1, -1), 5)]),
+          Table([[[P(C["party"], 10.5, bold=True)] + ([P(who, 8)] if who else []), P("Period: " + led_period(C), 9, 2, bold=True)]], colWidths=[W * .66, W * .34],
+                style=[("BOX", (0, 0), (-1, -1), .6, colors.grey), ("BACKGROUND", (0, 0), (-1, -1), SOFT), ("VALIGN", (0, 0), (-1, -1), "MIDDLE"), ("BOTTOMPADDING", (0, 0), (-1, -1), 5)]), Spacer(1, 5)]
+    hs = C["heads"]; k = W / sum(h[1] for h in hs)
+    body = [[P(h[0], 7.6, 1, colors.white, True) for h in hs]] + [[P(cons_cell(v, h[2]), al=AL[h[2]]) for v, h in zip(r, hs)] for r in C["rows"]]
+    body.append([P(cons_cell(v, h[2]), al=AL[h[2]], bold=True) for v, h in zip(cons_total(C), hs)])
+    el.append(Table(body, colWidths=[h[1] * k for h in hs], repeatRows=1, style=TableStyle([
+        ("GRID", (0, 0), (-1, -1), .5, colors.grey), ("BACKGROUND", (0, 0), (-1, 0), GREEN), ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
+        ("ROWBACKGROUNDS", (0, 1), (-1, -2), [colors.white, SOFT]), ("BACKGROUND", (0, -1), (-1, -1), colors.HexColor("#F6E3DE")),
+        ("LEFTPADDING", (0, 0), (-1, -1), 2.5), ("RIGHTPADDING", (0, 0), (-1, -1), 2.5), ("TOPPADDING", (0, 0), (-1, -1), 3), ("BOTTOMPADDING", (0, 0), (-1, -1), 4)])))
+    el += [Spacer(1, 28), P("For " + cfg("COMPANY_NAME"), 9, 2, bold=True)]
+    buf = io.BytesIO()
+    def foot(c, doc):
+        c.setFont("Ari", 7.5); c.drawRightString(824, 12, f"Page {doc.page}")
+    SimpleDocTemplate(buf, pagesize=(842, 595), leftMargin=8, rightMargin=8, topMargin=16, bottomMargin=24, title="Consignment Report").build(el, onFirstPage=foot, onLaterPages=foot)
+    return buf.getvalue()
+
+def cons_xlsx(C):
+    from openpyxl import Workbook
+    from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
+    from openpyxl.utils import get_column_letter as GL
+    thin = Side(style="thin", color="9E9E9E"); bx = Border(left=thin, right=thin, top=thin, bottom=thin)
+    F = lambda **k: Font(name="Arial", **k)
+    fill = lambda c: PatternFill("solid", fgColor=c)
+    hs = C["heads"]; n = len(hs); wb = Workbook(); ws = wb.active; ws.title = "Consignment Report"
+    for r, (t, sz, col, bg, h) in enumerate(((cfg("COMPANY_NAME"), 16, "8E3B2A", None, 26), (cfg("COMPANY_ADDRESS"), 9.5, "333333", None, 18), ("CONSIGNMENT REPORT", 12.5, "FFFFFF", "1B5E3A", 22),
+                                             (f"{C['party']}     |     Period: {led_period(C)}", 11, "000000", "EEF5F0", 22), (led_who(C), 9.5, "333333", None, 18)), 1):
+        ws.merge_cells(start_row=r, start_column=1, end_row=r, end_column=n); x = ws.cell(r, 1, t); x.data_type = "s"; x.font = F(size=sz, bold=r not in (2, 5), color=col)
+        x.alignment = Alignment(horizontal="center", vertical="center"); ws.row_dimensions[r].height = h
+        if bg:
+            x.fill = fill(bg)
+    W = [6, 12, 13, 28, 28, 15, 16, 32, 8, 12, 18, 18, 15, 13, 11, 13]
+    def put(r, vals, bold=False, bg=None, white=False):
+        for i, v in enumerate(vals, 1):
+            x = ws.cell(r, i, None if v == "" else v); x.font = F(size=10, bold=bold, color="FFFFFF" if white else "000000"); x.border = bx
+            if isinstance(v, str) and v and not v.startswith("=SUM("):
+                x.data_type = "s"
+            x.alignment = Alignment(vertical="center", wrap_text=True, horizontal="center" if white or hs[i - 1][2] == "c" else None)
+            x.number_format = "dd-mm-yyyy" if isinstance(v, dt.date) else "#,##0.00" if hs[i - 1][2] == "r" else "General"
+            if bg:
+                x.fill = fill(bg)
+    put(7, [h[0] for h in hs], True, "8E3B2A", True); ws.row_dimensions[7].height = 24
+    for i in range(n):
+        ws.column_dimensions[GL(i + 1)].width = W[i]
+    for k, r in enumerate(C["rows"]):
+        put(8 + k, r); _xl_wrap_row(ws, 8 + k, [(4, 28), (5, 28), (8, 32), (11, 18), (12, 18)])
+    t, e = cons_total(C), 7 + len(C["rows"])
+    if C["rows"]:
+        t[8] = f"=SUM(I8:I{e})"
+        if C["amounts"]:
+            t[15] = f"=SUM(P8:P{e})"
+    put(e + 1, t, True, "F6E3DE")
+    ws.freeze_panes = "A8"; ws.sheet_view.showGridLines = False
+    ws.page_setup.orientation = "landscape"; ws.page_setup.paperSize = ws.PAPERSIZE_A4; ws.page_setup.fitToWidth = 1; ws.page_setup.fitToHeight = 0
+    ws.sheet_properties.pageSetUpPr.fitToPage = True; ws.print_title_rows = "7:7"
+    buf = io.BytesIO(); wb.save(buf)
+    return buf.getvalue()
+
+def cons_table(C):
+    st.dataframe(pd.DataFrame([[cons_cell(v, h[2]) for v, h in zip(r, C["heads"])] for r in C["rows"]] + [[cons_cell(v) for v in cons_total(C)]], columns=[h[0] for h in C["heads"]]), hide_index=True, use_container_width=True)
+
+def cons_link(C):
+    return report_link("cr", [C["party"], str(C["from"]), str(C["to"]), C["role"], int(C["amounts"])])
+
+def cons_from_link(tok, sig):
+    v = report_open("cr", tok, sig)
+    return cons_make(v[0], dt.date.fromisoformat(v[1]), dt.date.fromisoformat(v[2]), v[3], bool(v[4])) if v else None
+
+def cons_page():
+    ss = st.session_state
+    st.subheader("📦 Consignment Report")
+    st.caption("Client chunein: us samay ke uske saare consignment ek report mein. PDF, Excel, Print, aur seedha client ke WhatsApp par.")
+    try:
+        rows, parties = lr_all(), bill_parties()
+    except Exception as e:
+        st.error(f"Data nahi mil paya: {e}"); return
+    per = samay_pick("cr_")
+    if not per:
+        return
+    d1, d2 = per
+    a, b = st.columns(2)
+    ty = a.radio("Client", ["Sabhi"] + CTYPES, horizontal=True, key="cr_type", help="GST number wali party Corporate maani jaati hai, baaki Individual. Parties page par badal sakte hain.")
+    rl = b.selectbox("Client kis roop mein?", ["", "consignor", "consignee", "billto"], key="cr_role",
+                     format_func={"": "Sender ya Receiver, dono", "consignor": "Sender (Consignor)", "consignee": "Receiver (Consignee)", "billto": "Bill To"}.get)
+    names, cnt = {}, {}
+    for r in rows:
+        inn = bool(_lr_date(r)) and d1 <= _lr_date(r) <= d2
+        for k in {_pkey(r.get(w)): r.get(w) for w in ([rl] if rl else WHO) if str(r.get(w) or "").strip()}.items():
+            names.setdefault(k[0], str(k[1]).strip()); cnt[k[0]] = cnt.get(k[0], 0) + inn
+    names = {k: n for k, n in names.items() if ty == "Sabhi" or client_type(n, parties) == ty}
+    if not names:
+        st.info("Is tarah ka koi client saved LR mein nahi hai."); return
+    if ss.get("cr_party") not in [None] + list(names):
+        ss["cr_party"] = None
+    pk = st.selectbox("Client chunein", sorted(names, key=lambda k: (not cnt[k], names[k].lower())), index=None, key="cr_party", placeholder="Naam type karke dhoondhein",
+                      format_func=lambda k: f"{names[k]}  |  {client_type(names[k], parties)}  |  {cnt[k]} consignment")
+    if not pk:
+        return
+    amt = st.checkbox("Bhada / amount bhi dikhayein", key="cr_amt", help="Sirf un LR ka jinka bhada yahi client deta hai. Doosri party ka bhada nahi dikhta.")
+    C = cons_make(names[pk], d1, d2, rl, amt, rows)
+    if not C["n"]:
+        st.info(f"{names[pk]} ka {led_period(C)} mein koi consignment nahi hai."); return
+    for col_, t, v in zip(st.columns(4), ("Consignment", "Units", "Weight", "Truck mein loaded"), (C["n"], f"{C['units']:g}", C["kg"] or "-", f"{C['loaded']} / {C['n']}")):
+        col_.caption(t); col_.markdown(f"**{v}**")
+    cons_table(C)
+    pdf, xls, name = cons_pdf(C), cons_xlsx(C), cons_name(C)
+    a, b, c = st.columns(3)
+    a.download_button("📄 PDF", pdf, file_name=name + ".pdf", mime="application/pdf", type="primary", use_container_width=True)
+    b.download_button("📥 Excel", xls, file_name=name + ".xlsx", mime=XLSX_MIME, use_container_width=True)
+    with c:
+        print_button(pdf, "🖨️ Print", "pcons")
+    msg = "\n".join([f"Namaste {C['party']},", "", f"{cfg('COMPANY_NAME')} - Consignment Report", f"Period: {led_period(C)}", f"Total consignment: {C['n']}"]
+                    + ([f"Units: {C['units']:g}"] if C["units"] else []) + ([f"Weight: {C['kg']}"] if C["kg"] else []) + ([f"Amount: Rs {inr(C['total'])}"] if amt else []))
+    wa_ui("cr_", pk, C["party"], rows, msg, cons_link(C), pdf, xls, name)
 
 # ---------- QR viewer: QR scan karne par LR / bill khulta hai (password ke bina, sirf signed link se) ----------
 if "n" in st.query_params:
@@ -3557,6 +3750,22 @@ if "lg" in st.query_params:   # party ko bheja gaya ledger link
         _c2.download_button("📥 Excel download karein", ledger_xlsx(_L), file_name=led_name(_L) + ".xlsx", mime=XLSX_MIME, use_container_width=True)
     else:
         st.error("Ye ledger link sahi nahi hai ya purana ho gaya hai. Naya link mangwa lein.")
+    st.stop()
+
+if "cr" in st.query_params:   # client ko bheja gaya consignment report link
+    try:
+        _C = cons_from_link(str(st.query_params["cr"]), st.query_params.get("s", ""))
+    except Exception:
+        _C = None
+    if _C:
+        st.title("📦 " + cfg("COMPANY_NAME")); st.subheader(_C["party"])
+        st.write(f"Consignment Report  |  Period: {led_period(_C)}  |  **{_C['n']} consignment**")
+        cons_table(_C)
+        _c1, _c2 = st.columns(2)
+        _c1.download_button("📄 PDF download karein", cons_pdf(_C), file_name=cons_name(_C) + ".pdf", mime="application/pdf", type="primary", use_container_width=True)
+        _c2.download_button("📥 Excel download karein", cons_xlsx(_C), file_name=cons_name(_C) + ".xlsx", mime=XLSX_MIME, use_container_width=True)
+    else:
+        st.error("Ye report link sahi nahi hai ya purana ho gaya hai. Naya link mangwa lein.")
     st.stop()
 
 if "bill" in st.query_params:
@@ -3808,7 +4017,7 @@ def backup_page():
             except Exception as e:
                 st.error(f"Restore nahi ho paya: {e}")
 
-MENU = ["Naya LR", "Saved LR", "🚛 Truck Report", "🧾 Bill", "🗂️ Saved Bills", "🏢 Parties", "📗 Party Ledger", "📒 LR Register", "📊 Reports", "Company Details", "💾 Backup", "🔐 Password"]
+MENU = ["Naya LR", "Saved LR", "🚛 Truck Report", "📦 Consignment Report", "🧾 Bill", "🗂️ Saved Bills", "🏢 Parties", "📗 Party Ledger", "📒 LR Register", "📊 Reports", "Company Details", "💾 Backup", "🔐 Password"]
 if st.session_state.get("_open_bill_next"):
     open_bill_cb(st.session_state.pop("_open_bill_next"))
 page = st.radio("Menu", MENU, horizontal=True, key="page", label_visibility="collapsed")
@@ -3844,6 +4053,8 @@ if page == "🔐 Password":
 
 if page == "🚛 Truck Report":
     truck_page()
+if page == "📦 Consignment Report":
+    cons_page()
 if page == "🧾 Bill":
     bill_page()
 if page == "🗂️ Saved Bills":
