@@ -16,6 +16,13 @@ TRUCK REPORT (naya)
 - PDF, Excel aur Print. "Bhada / amount dikhayein" hata dein to report bina rate ke banegi (driver ko dene ke liye).
 - Galti se chadhi LR neeche se utaar sakte hain.
 
+PARTY LEDGER
+- Menu > Party Ledger: Sender, Receiver ya Bill To mein se party chunein, phir Daily / Weekly / Monthly / Apni dates.
+- PDF, Excel, Print. "WhatsApp Web par bhejein": online app mein message ke saath link jaata hai, party usse PDF aur Excel download karti hai (90 din).
+- Laptop version mein file download hoti hai aur chat khulti hai; file WhatsApp mein khud lagani hoti hai.
+- Bhada kiske khaate mein: bill bana ho to bill wali party; warna To Pay = Receiver, Paid = Sender, TBB = Bill To.
+- Party se paisa mile to usi page par "Payment ki entry" karein. LR ka Advance / Paid apne aap aata hai.
+
 LR (RGP)
 - Mic / voice file / type karke "Form bharein", ya haath se bharein. Sender, Receiver, From, To ke dropdown hain.
 - Party ek baar save hone par mobile, address, city, GST No agli baar apne aap aate hain.
