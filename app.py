@@ -244,6 +244,11 @@ def lr_all():
     sc = cur_scope()
     return [d for d in lr_everyone() if sc is None or branch_of(d) == sc]
 
+def sees_all_lr():
+    """Admin ne is user ko sabhi branch ki LR dekhne ki chhoot di hai (sirf dekhna / print, badalna nahi)."""
+    u = cur_user() or {}
+    return bool(u.get("all_lr")) and not u.get("admin") and u.get("branch") != NOBODY
+
 def _norm_no(no):
     return str(no or "").strip().upper()
 
@@ -3192,6 +3197,17 @@ def _br_save_cb():
         ss["brmsg"] = ("error", f"Save nahi hui: {e}")
 
 
+def _us_vis_cb(uid):
+    """Toggle dabate hi save."""
+    ss = st.session_state
+    try:
+        _kv_soft.clear(); us = users_get()
+        if uid in us:
+            us[uid]["all_lr"] = bool(ss.get("vis_" + uid)); users_put(us)
+            ss["vismsg"] = ("success", f"{us[uid].get('name') or uid}: sabhi branch ki LR dekhna {'ON' if us[uid]['all_lr'] else 'OFF'} kar diya.")
+    except Exception as e:
+        ss["vismsg"] = ("error", f"Save nahi hua: {e}")
+
 def users_page():
     ss = st.session_state
     st.subheader("👥 Users aur Branches")
@@ -3216,9 +3232,20 @@ def users_page():
     if "brmsg" in ss:
         kind, txt = ss.pop("brmsg"); getattr(st, kind)(txt)
     st.divider()
+    st.markdown("#### 👁️ Sabhi branch ki LR dekhne ki chhoot")
+    st.caption("ON: ye user 'Saved LR' page par sabhi branch ki booked LR dekh aur print kar sakta hai. Edit, delete, bill, payment aur report sirf apni branch ki rahegi. OFF: sirf apni branch ki LR.")
+    if "vismsg" in ss:
+        kind, txt = ss.pop("vismsg"); getattr(st, kind)(txt)
+    vis = [k for k, u in us.items() if not u.get("admin")]
+    if not vis:
+        st.info("Pehle neeche se koi user banayein. Admin ko sab dikhta hi hai.")
+    for k in vis:
+        ss["vis_" + k] = bool(us[k].get("all_lr"))
+        st.toggle(f"{us[k].get('name') or k}  ({k})  -  {branch_name(us[k].get('branch') or HO)}" + ("" if us[k].get("on", True) else "  -  ID band"), key="vis_" + k, on_change=_us_vis_cb, args=(k,))
+    st.divider()
     st.markdown("#### 👤 Users")
     pick_table(pd.DataFrame([{"User ID": k, "Naam": u.get("name", ""), "Kaam": "Admin" if u.get("admin") else "User", "Branch": "Sab" if u.get("admin") else branch_name(u.get("branch") or HO),
-                                "Chalu": "Haan" if u.get("on", True) else "Band"} for k, u in us.items()]), [{"e": (_us_edit_cb, (k,)), "d": None if k == ss.get("uid") else ("user", k)} for k in us], "us_tbl"); st.caption(CLICK)
+                                "Sabhi LR dekhna": "Haan" if u.get("admin") or u.get("all_lr") else "Nahi", "Chalu": "Haan" if u.get("on", True) else "Band"} for k, u in us.items()]), [{"e": (_us_edit_cb, (k,)), "d": None if k == ss.get("uid") else ("user", k)} for k in us], "us_tbl"); st.caption(CLICK)
     if ss.get("us_pick") not in ["__new__"] + list(us) or "us_id" not in ss:
         ss["us_pick"] = "__new__"; _us_load_cb()
     st.selectbox("Naya user banayein ya purana badlein", ["__new__"] + list(us), key="us_pick", on_change=_us_load_cb, format_func=lambda k: "➕ Naya user" if k == "__new__" else f"✏️ {k} ({us[k].get('name', '')})")
@@ -5527,8 +5554,15 @@ def _lr_pick_ui(shown, sel):
 
 if page == "Saved LR":
     st.caption("Storage: " + storage_mode())
+    _see = sees_all_lr() and len(branches()) > 1
+    _mine = lambda r: not _see or branch_of(r) == my_branch()     # doosri branch ki LR: sirf dekhna / print
     try:
         rows = lr_all()
+        if _see:
+            _bs = ["*", my_branch()] + [k for k in branches() if k != my_branch()]
+            _b = st.selectbox("🏢 Kis branch ki LR?", _bs, key="sl_branch", format_func=lambda k: "Sabhi branch" if k == "*" else branch_name(k) + (" (meri branch)" if k == my_branch() else ""))
+            rows = [r for r in lr_everyone() if _b == "*" or branch_of(r) == _b]
+            st.caption("Doosri branch ki LR sirf dekh aur print kar sakte hain. Edit / Delete / Bill sirf apni branch ka hota hai.")
     except Exception as e:
         rows = []
         st.error(f"Saved LR nahi mil paye: {e}")
@@ -5544,21 +5578,24 @@ if page == "Saved LR":
                 return dt.date.fromisoformat(str(x)).strftime("%d-%m-%Y")
             except ValueError:
                 return str(x)
-        _adm = is_admin() and len(branches()) > 1
+        _adm = _see or (is_admin() and len(branches()) > 1)
         df = pd.DataFrame([{"RGP No": r["lr_no"], **({"Branch": branch_name(branch_of(r)), "Kisne banayi": r.get("by", "")} if _adm else {}), "Date": _dd(r["date"]), "Sender": r["consignor"], "Receiver": r["consignee"],
                             "From": r["frm"], "To": r["to"], "Truck": r["truck"], "Units": r["packages"], "Weight": wtxt(r), "Payment": r["ftype"], "Total": money(lr_total(r)),
                             "Balance": money(lr_balance(r)), "Invoice": r["invoice"],
-                            "Bill No": (r.get("bill") or r.get("billed_in") or {}).get("inv_no", "")} for r in shown])
-        _sel_rows = _lr_table(df, [A_lr(r) for r in shown])
+                            "Bill No": (r.get("bill") or r.get("billed_in") or {}).get("inv_no", "") if _mine(r) else ""} for r in shown])
+        _sel_rows = _lr_table(df, [A_lr(r) if _mine(r) else None for r in shown])
         if shown:
             idx = _lr_pick_ui(shown, _sel_rows)
             if idx is not None:
-                e1, e2 = st.columns(2)
-                e1.button("✏️ Ye LR edit karein / PDF dobara banayein", type="primary", use_container_width=True,
-                          on_click=edit_lr_cb, args=(shown[idx],))
-                e2.button("🧾 Bill dekhein" if (shown[idx].get("bill") or shown[idx].get("billed_in")) else "🧾 Is LR ka Bill banayein", use_container_width=True,
-                          on_click=open_bill_cb, args=(shown[idx]["lr_no"],))
-                delete_ui("lr", shown[idx]["lr_no"], f"LR {shown[idx]['lr_no']}")
+                if _mine(shown[idx]):
+                    e1, e2 = st.columns(2)
+                    e1.button("✏️ Ye LR edit karein / PDF dobara banayein", type="primary", use_container_width=True,
+                              on_click=edit_lr_cb, args=(shown[idx],))
+                    e2.button("🧾 Bill dekhein" if (shown[idx].get("bill") or shown[idx].get("billed_in")) else "🧾 Is LR ka Bill banayein", use_container_width=True,
+                              on_click=open_bill_cb, args=(shown[idx]["lr_no"],))
+                    delete_ui("lr", shown[idx]["lr_no"], f"LR {shown[idx]['lr_no']}")
+                else:
+                    st.info(f"🔒 Ye LR {branch_name(branch_of(shown[idx]))} branch ki hai: sirf dekh aur print kar sakte hain.")
                 copy_choice("ncopy_saved")
                 p1, p2 = st.columns(2)
                 with p1:
@@ -5567,7 +5604,7 @@ if page == "Saved LR":
                     except Exception as e:
                         st.caption(f"LR print nahi bana: {e}")
                 with p2:
-                    if shown[idx].get("bill"):
+                    if shown[idx].get("bill") and _mine(shown[idx]):
                         try:
                             print_button(make_bill_pdf(shown[idx], shown[idx]["bill"]), f"🖨️ Bill {shown[idx]['bill'].get('inv_no', '')} Print", "sbill")
                         except Exception as e:

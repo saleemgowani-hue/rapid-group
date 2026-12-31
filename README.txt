@@ -20,6 +20,7 @@ USERS AUR BRANCHES
 - Login User ID + password se. Pehli baar Admin ID banti hai (purane software mein: User ID admin, password wahi purana).
 - Admin: Menu > Users / Branches mein branch aur user banata hai, password badalta hai, ID band karta hai. Upar 'Kis branch ka data?' se ek ya sabhi branch dekhta hai.
 - User: sirf apni branch ki LR, bill, party, payment aur report dekhta aur badalta hai. Company Details, Backup aur Users page sirf admin ke hain.
+- Users / Branches page par admin kisi user ke liye 'Sabhi branch ki LR dekhne ki chhoot' ON / OFF kar sakta hai. ON hone par bhi wo doosri branch ki LR sirf dekh aur print kar sakta hai.
 - Purana saara data Head Office ka maana jaata hai. Admin LR edit karke uski branch badal sakta hai.
 - Branch ko apna RGP / Bill prefix dein to uski alag ginti chalti hai. Na dein to sab branch ek hi ginti se number leti hain.
 - Backup file mein users aur password nahi jaate.
